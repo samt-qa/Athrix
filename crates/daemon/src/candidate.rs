@@ -199,6 +199,28 @@ impl CandidateFilter {
     }
 }
 
+/// True if `path` is a cloud-only placeholder (OneDrive and other cloud files not kept on
+/// this device): reading it would make the provider download it first. Content indexing skips
+/// those; once the user downloads one its attributes change and it is indexed like any file.
+/// Reading the attributes does not download anything.
+pub fn is_cloud_only(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_OPEN: u32 = 0x4_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Case-insensitive, component-wise `path.starts_with(prefix)`.
 pub(crate) fn starts_with_ci(path: &Path, prefix: &Path) -> bool {
     let mut p = path.components();

@@ -352,6 +352,10 @@ fn candidates(
         }
         let meta = view.meta(id);
         let path = view.path(id);
+        // A cloud-only file (OneDrive...) would be downloaded just to hash it.
+        if athrix_daemon::is_cloud_only(&path) {
+            continue;
+        }
         out.push(Candidate {
             key: path_key(&path),
             path,

@@ -149,17 +149,35 @@ pub fn excluded_folders() -> Vec<PathBuf> {
         .clone()
 }
 
-/// The OneDrive folders of this user, from the variables OneDrive sets (`OneDrive`,
-/// `OneDriveConsumer`, `OneDriveCommercial`): existing absolute folders, without duplicates.
+/// The OneDrive folders of this user: those named by the variables OneDrive sets (`OneDrive`,
+/// `OneDriveConsumer`, `OneDriveCommercial`: only one personal and one work account), plus
+/// every folder of the user profile named `OneDrive` or `OneDrive - <organization>` (where
+/// OneDrive puts each account by default, so a second work account is found too). Existing
+/// absolute folders, without duplicates.
 pub fn onedrive_folders() -> Vec<PathBuf> {
-    onedrive_folders_from(|name| std::env::var_os(name))
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    onedrive_folders_from(|name| std::env::var_os(name), profile.as_deref())
 }
 
-fn onedrive_folders_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+fn onedrive_folders_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    profile: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+        .into_iter()
+        .filter_map(|name| var(name).map(PathBuf::from))
+        .collect();
+    if let Some(entries) = profile.and_then(|p| fs::read_dir(p).ok()) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.eq_ignore_ascii_case("OneDrive") || name.starts_with("OneDrive - ") {
+                found.push(e.path());
+            }
+        }
+    }
     let mut out: Vec<PathBuf> = Vec::new();
-    for name in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-        let Some(v) = var(name) else { continue };
-        let p = PathBuf::from(v);
+    for p in found {
         if p.is_absolute() && p.is_dir() && !out.iter().any(|o| path_key(o) == path_key(&p)) {
             out.push(p);
         }
@@ -615,13 +633,23 @@ mod tests {
         let personal = dir.path().join("OneDrive");
         fs::create_dir_all(&personal).unwrap();
         let p = personal.clone();
-        let found = onedrive_folders_from(|name| match name {
-            "OneDrive" | "OneDriveConsumer" => Some(p.clone().into_os_string()),
-            "OneDriveCommercial" => Some("relative".into()),
-            _ => None,
-        });
-        assert_eq!(found, [personal]);
-        assert!(onedrive_folders_from(|_| None).is_empty());
+        let found = onedrive_folders_from(
+            |name| match name {
+                "OneDrive" | "OneDriveConsumer" => Some(p.clone().into_os_string()),
+                "OneDriveCommercial" => Some("relative".into()),
+                _ => None,
+            },
+            None,
+        );
+        assert_eq!(found, [personal.clone()]);
+        assert!(onedrive_folders_from(|_| None, None).is_empty());
+        // Every account folder of the profile, even one no variable names.
+        let work = dir.path().join("OneDrive - Second Org");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(dir.path().join("Documents")).unwrap();
+        let mut all = onedrive_folders_from(|_| None, Some(dir.path()));
+        all.sort();
+        assert_eq!(all, [personal, work]);
         // An older settings file without the field keeps OneDrive indexed.
         let old: DriveSettingsFile =
             serde_json::from_str(r#"{"version":1,"includeRemovable":true,"includeNetwork":false}"#)

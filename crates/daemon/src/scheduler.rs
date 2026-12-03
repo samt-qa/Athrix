@@ -995,6 +995,11 @@ fn index_file(sh: &Shared, tx: &SyncSender<WriterMsg>, key: String, c: Candidate
         Ok(false) => {}
         Err(e) => tracing::warn!(path = %key, error = %e, "freshness check failed"),
     }
+    if crate::candidate::is_cloud_only(&c.path) {
+        // Not on this device: reading it would download it from the cloud.
+        sh.finish(&key, true);
+        return;
+    }
     match sh.extractor.extract(&c.path, c.kind) {
         Ok(text) => {
             let msg = WriterMsg::Add {

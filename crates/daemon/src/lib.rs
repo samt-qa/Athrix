@@ -120,7 +120,9 @@ mod queue;
 mod scheduler;
 mod worker_extractor;
 
-pub use candidate::{Candidate, CandidateFilter, default_priority_folders, path_key};
+pub use candidate::{
+    Candidate, CandidateFilter, default_priority_folders, is_cloud_only, path_key,
+};
 pub use extractor::{ExtractFailure, Extractor, InProcessExtractor};
 pub use probe::{DefaultProbe, NullProbe, SystemProbe, SystemState};
 pub use progress::{FailureCounts, FailureKind, PauseReasons, Progress, RunState};
