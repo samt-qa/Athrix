@@ -114,7 +114,7 @@ pub fn run() {
     }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Athrix starting");
     memlog::start();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // First, per the plugin's docs: a second launch exits right away and this instance
         // shows its main window instead (no second tray icon, no failed shortcut).
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
@@ -202,14 +202,21 @@ pub fn run() {
             mcp::mcp_server_path,
             mcp::mcp_pick_folder,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building the Athrix app")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                // Commit what was extracted, join the indexing threads, save frecency.
-                app.state::<state::AppState>().content.shutdown();
-            }
-        });
+        .build(tauri::generate_context!());
+    // A release build has no console, so a panic here would vanish: log the cause instead.
+    let app = match app {
+        Ok(app) => app,
+        Err(err) => {
+            tracing::error!("error while building the Athrix app: {err}");
+            return;
+        }
+    };
+    app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            // Commit what was extracted, join the indexing threads, save frecency.
+            app.state::<state::AppState>().content.shutdown();
+        }
+    });
 }
 
 /// The log file: `%LOCALAPPDATA%\com.samt.athrix\logs\athrix.log` on Windows (next to the
