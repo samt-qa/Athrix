@@ -129,6 +129,12 @@ pub enum RescanReason {
     /// The saved position is beyond the journal end (volume restored from a backup?).
     #[error("saved position is beyond the end of the journal")]
     CursorAhead,
+    /// The journal refused the saved position (not a record boundary).
+    #[error("the journal refused the saved position")]
+    CursorRejected,
+    /// More changes than a replay is allowed to handle; a walk is faster.
+    #[error("too many changes since the saved position")]
+    TooManyChanges,
 }
 
 /// What a journal record means for a name index.

@@ -62,9 +62,10 @@ use athrix_fs_index::{
 use crate::model::{IndexState, IndexStatus};
 use crate::roots::{key_has_prefix, path_key};
 
+mod journal_replay;
 mod snapshot_store;
 
-pub use snapshot_store::SnapshotStore;
+pub use snapshot_store::{SavedJournal, SnapshotStore};
 
 /// Bits of an index generation. Generations wrap within this width so result ids
 /// (`generation << 32 | entry`) stay below 2^53, the largest integer JavaScript holds exactly.
@@ -438,6 +439,9 @@ pub struct Indexer {
     /// often; unset means [`crate::volumes::roots_on_removable_drives`] every
     /// [`POLL_INTERVAL`].
     poll_policy: OnceLock<(PollPolicy, Duration)>,
+    /// Light memory mode: the USN journal positions the next saved snapshot is current at
+    /// (taken when a walk starts, or after a replay; see `journal_replay.rs`).
+    journal_mark: Mutex<Option<Vec<SavedJournal>>>,
 }
 
 /// Picks, among the roots about to be watched, those to poll instead (no handle kept open, so
@@ -773,12 +777,15 @@ impl Indexer {
     /// The indexing thread: optionally loads the snapshot, runs `job` (saving each walked
     /// result), then the work queued meanwhile.
     fn run(self: &Arc<Self>, mut job: Job, listener: &StatusListener, use_snapshot: bool) {
-        if use_snapshot {
-            self.load_snapshot(&mut job, listener);
-        }
+        let mut replayed = use_snapshot && self.load_snapshot(&mut job, listener);
         loop {
             let started = Instant::now();
-            let result = self.run_job(&job);
+            // Brought up to date from the USN journal: nothing to walk.
+            let result = if std::mem::take(&mut replayed) {
+                Ok(None)
+            } else {
+                self.run_job(&job)
+            };
             let elapsed_ms = millis_since(started);
             if result.is_err() {
                 let mut core = self.core();
@@ -874,6 +881,7 @@ impl Indexer {
     /// index's roots, empty).
     fn walk_all(self: &Arc<Self>, roots: &[PathBuf]) -> Result<Arc<IndexView>, Option<String>> {
         let online = self.online(roots);
+        self.set_journal_mark(&online);
         self.begin_walk(&online, &online);
         let opts = walk_options(&online);
         // Light memory mode: the walk goes straight to a mapped snapshot file.
@@ -904,6 +912,7 @@ impl Indexer {
         }
         tracing::info!(add = ?work.add, dropped = ?work.dropped, "updating the indexed roots");
         let online = self.online(roots);
+        self.set_journal_mark(&online);
         self.begin_walk(&online, &work.add);
         let walked = if work.add.is_empty() {
             FileIndex::default()
@@ -953,9 +962,13 @@ impl Indexer {
     /// hidden), if there is a valid one, makes it current and reports `ready`, then reports
     /// `indexing` for the job that follows (`job`, or the work queued meanwhile merged into
     /// it). A missing or unusable snapshot changes nothing.
-    fn load_snapshot(self: &Arc<Self>, job: &mut Job, listener: &StatusListener) {
+    ///
+    /// Light memory mode: if the job is a full walk of exactly the snapshot's roots and the
+    /// USN journal can be replayed from the snapshot's saved positions, the changed folders
+    /// are re-read instead and `true` is returned (the job then needs no walk).
+    fn load_snapshot(self: &Arc<Self>, job: &mut Job, listener: &StatusListener) -> bool {
         let Some(store) = self.snapshots.get() else {
-            return;
+            return false;
         };
         let started = Instant::now();
         let wanted = job.roots().to_vec();
@@ -965,13 +978,13 @@ impl Indexer {
                 None
             });
         let Some((index, saved)) = loaded else {
-            return;
+            return false;
         };
         let view = match self.install_walked(index, &saved, &[]) {
             Ok(view) => view,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot use the index snapshot; ignoring it");
-                return;
+                return false;
             }
         };
         let extra: Vec<PathBuf> = saved
@@ -1007,6 +1020,81 @@ impl Indexer {
         listener(&ready);
         listener(&indexing);
         self.notify_base(&self.index().unwrap_or(view));
+        let replayable = store.is_mapped() && matches!(&*job, Job::Full(r) if *r == saved);
+        replayable && self.replay_journal(store, &saved)
+    }
+
+    /// Light memory mode: brings the loaded snapshot of `roots` up to date from the USN
+    /// journal (see `journal_replay.rs`) and saves it. False (logged) means: walk instead.
+    fn replay_journal(self: &Arc<Self>, store: &SnapshotStore, roots: &[PathBuf]) -> bool {
+        let saved = store.saved_journals();
+        if saved.is_empty() {
+            tracing::info!("no USN journal position saved with the snapshot; walking");
+            return false;
+        }
+        let online = self.online(roots);
+        if online.len() != roots.len() {
+            return false;
+        }
+        let started = Instant::now();
+        // Watch first, so nothing changed while replaying is missed.
+        self.begin_walk(&online, &[]);
+        self.core().during_walk = None;
+        let replayed =
+            match catch_unwind(AssertUnwindSafe(|| journal_replay::replay(roots, &saved))) {
+                Ok(Ok(r)) => r,
+                Ok(Err(reason)) => {
+                    tracing::info!(%reason, "cannot replay the USN journal; walking");
+                    return false;
+                }
+                Err(_) => {
+                    tracing::error!("replaying the USN journal panicked; walking");
+                    return false;
+                }
+            };
+        let (live, session) = {
+            let core = self.core();
+            match &core.live {
+                Some(live) if core.live_roots == roots => (Arc::clone(live), core.session),
+                _ => return false,
+            }
+        };
+        let refresh = Instant::now();
+        let Ok(stats) = catch_unwind(AssertUnwindSafe(|| live.refresh_folders(&replayed.folders)))
+        else {
+            tracing::error!("refreshing changed folders panicked; walking");
+            return false;
+        };
+        self.publish_applied(&live, session, stats, refresh, true);
+        tracing::info!(
+            folders = replayed.folders.len(),
+            records = replayed.records,
+            unresolved = replayed.unresolved,
+            upserted = stats.upserted,
+            removed = stats.removed,
+            elapsed_ms = millis_since(started),
+            "index brought up to date from the USN journal"
+        );
+        *self
+            .journal_mark
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(replayed.next);
+        if stats.changed() {
+            self.save_snapshot(roots);
+        }
+        true
+    }
+
+    /// Light memory mode: remembers the journal positions of `roots` for the next save.
+    fn set_journal_mark(&self, roots: &[PathBuf]) {
+        let mark = match self.snapshots.get() {
+            Some(store) if store.is_mapped() => journal_replay::mark(roots),
+            _ => None,
+        };
+        *self
+            .journal_mark
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = mark;
     }
 
     /// Saves the current live index as the snapshot of `roots`, if a store is set and the live
@@ -1031,7 +1119,15 @@ impl Indexer {
             }
         };
         let started = Instant::now();
-        let saved = catch_unwind(AssertUnwindSafe(|| store.save(&snapshot, roots)));
+        let journals = self
+            .journal_mark
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        let saved = catch_unwind(AssertUnwindSafe(|| {
+            store.save_with_journals(&snapshot, roots, &journals)
+        }));
         match &saved {
             Ok(Ok(())) => tracing::info!(
                 elapsed_ms = millis_since(started),
@@ -1805,6 +1901,48 @@ mod tests {
         // The walk's result is saved for the next start-up (wait for the thread to finish).
         assert!(eventually(|| !second.lock().running));
         assert_eq!(store.load(&roots).unwrap().len(), 6);
+    }
+
+    /// Light mode, stage 4: the next start replays the USN journal instead of walking.
+    #[test]
+    fn light_mode_start_replays_the_journal_instead_of_walking() {
+        let data = tree();
+        let snaps = tempfile::tempdir().unwrap();
+        let roots = vec![data.path().to_path_buf()];
+        let light = || {
+            let ix = Arc::new(Indexer::new());
+            ix.set_snapshot_store(
+                SnapshotStore::new(snaps.path().join("index")).with_mapped(true),
+            );
+            ix
+        };
+        let first = light();
+        run_here(&first, &roots, true);
+        drop(first);
+        let store = SnapshotStore::new(snaps.path().join("index"));
+        if store.saved_journals().is_empty() {
+            return; // the temp folder is not on a local NTFS volume
+        }
+
+        fs::write(data.path().join("docs/جديد.txt"), b"x").unwrap();
+        fs::remove_file(data.path().join("docs/تقرير.pdf")).unwrap();
+        let second = light();
+        let (l, rx) = listener();
+        assert_eq!(
+            second.start_from_snapshot(roots.clone(), l),
+            StartOutcome::Started
+        );
+        let events: Vec<_> = (0..4).map(|_| next(&rx)).collect();
+        assert_eq!(states(&events)[3], IndexState::Ready);
+        assert!(eventually(|| !second.lock().running));
+        assert_eq!(second.status().elapsed_ms, None, "no walk ran");
+        let view = second.index().unwrap();
+        let paths: Vec<_> = (0..view.len() as u32).map(|id| view.path(id)).collect();
+        assert!(paths.iter().any(|p| p.ends_with("docs/جديد.txt")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("docs/تقرير.pdf")), "{paths:?}");
+        assert!(view.snapshot().base().is_mapped(), "saved and mapped again");
+        // The saved position moved on.
+        assert!(eventually(|| store.load(&roots).is_some_and(|ix| ix.len() == 5)));
     }
 
     #[test]

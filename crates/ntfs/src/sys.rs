@@ -249,6 +249,87 @@ pub(crate) fn is_elevated() -> io::Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
+/// Opens a directory (e.g. a volume root `C:\`) for attribute reads only. Unlike the raw
+/// volume, this needs no elevation, and it is enough to query and read the USN journal
+/// unprivileged (`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`) and to open files by id.
+pub(crate) fn open_dir(path: &str) -> io::Result<Handle> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    let path = wide(path);
+    // SAFETY: as in `open_device`.
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(Handle(h))
+    }
+}
+
+/// The full path (`C:\dir\name`) of the file or directory with NTFS file reference `frn` on
+/// the volume of `volume_hint` (any handle on that volume), for attribute reads only.
+pub(crate) fn path_by_id(volume_hint: &Handle, frn: u64) -> io::Result<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FileIdType,
+        GetFinalPathNameByHandleW, OpenFileById,
+    };
+    // SAFETY: FILE_ID_DESCRIPTOR is plain data; all-zero is a valid value.
+    let mut d: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    d.dwSize = size_of::<FILE_ID_DESCRIPTOR>() as u32;
+    d.Type = FileIdType;
+    d.Anonymous.FileId = frn as i64;
+    // SAFETY: `volume_hint` is a live handle and `d` a valid descriptor for this call.
+    let h = unsafe {
+        OpenFileById(
+            volume_hint.0,
+            &d,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let h = Handle(h);
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` u16s; flags 0 = normalized DOS path.
+        let n = unsafe { GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), buf.len() as u32, 0) }
+            as usize;
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n < buf.len() {
+            let s = String::from_utf16(&buf[..n]).map_err(io::Error::other)?;
+            return Ok(strip_verbatim(s));
+        }
+        buf.resize(n + 1, 0); // too small: `n` is the needed size including the NUL
+    }
+}
+
+/// `\\?\C:\x` → `C:\x`; `\\?\UNC\s\x` → `\\s\x`.
+fn strip_verbatim(s: String) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

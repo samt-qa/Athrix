@@ -769,6 +769,28 @@ impl LiveIndex {
         self.finish(st, stats)
     }
 
+    /// Brings whole folders up to date with the disk: each folder and every child it has in
+    /// the index or on disk is re-read (missing ones removed, new folders walked). For a
+    /// source that knows *which folders* changed but not which names, such as the
+    /// unprivileged USN journal replayed at start-up.
+    pub fn refresh_folders<P: AsRef<Path>>(&self, folders: &[P]) -> ApplyStats {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        {
+            let st = self.lock();
+            for f in folders {
+                let f = f.as_ref();
+                paths.push(f.to_path_buf());
+                st.child_paths(f, &mut paths);
+            }
+        }
+        for f in folders {
+            if let Ok(rd) = std::fs::read_dir(f.as_ref()) {
+                paths.extend(rd.flatten().map(|e| e.path()));
+            }
+        }
+        self.apply_paths(&paths)
+    }
+
     /// Applies changes as given, without reading the file system (for sources that already
     /// know the metadata, such as a USN journal reader, and for tests). Apply parents before
     /// children.
@@ -880,6 +902,27 @@ impl State {
         }
         path.parent()
             .is_some_and(|parent| self.known_dir(parent, &path_key(parent)))
+    }
+
+    /// Appends the paths of `folder`'s live children (base and delta) to `out`.
+    fn child_paths(&self, folder: &Path, out: &mut Vec<PathBuf>) {
+        let key = path_key(folder);
+        if let Some(id) = self.live_base(folder, &key) {
+            for &k in self.lookup.children(id) {
+                if !bit_is_set(&self.dead, k) {
+                    out.push(folder.join(self.base.name(k)));
+                }
+            }
+        }
+        let prefix = format!("{key}/");
+        for (k, a) in self.added.range(prefix.clone()..) {
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            if !k[prefix.len()..].contains('/') {
+                out.push(folder.join(&a.name));
+            }
+        }
     }
 
     fn resolve(&mut self, path: &Path, stats: &mut ApplyStats, depth: usize) {
@@ -1580,6 +1623,33 @@ mod tests {
         let snap = live.snapshot();
         assert!(!snap.has_changes());
         assert_eq!(names(&snap, "bulk").len(), 6);
+    }
+
+    #[test]
+    fn refresh_folders_finds_unreported_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        fs::create_dir_all(p.join("a").join("inner")).unwrap();
+        fs::write(p.join("a").join("inner").join("kept.txt"), b"x").unwrap();
+        fs::write(p.join("gone.txt"), b"x").unwrap();
+        let opts = WalkOptions::new([p]);
+        let live = LiveIndex::new(walk(&opts).unwrap(), &opts).unwrap();
+        fs::remove_file(p.join("gone.txt")).unwrap();
+        fs::write(p.join("fresh.md"), b"x").unwrap();
+        fs::rename(p.join("a"), p.join("moved")).unwrap();
+        // Only the folder is named, not the files.
+        let stats = live.refresh_folders(&[p]);
+        assert!(stats.changed(), "{stats:?}");
+        let snap = live.snapshot();
+        assert!(names(&snap, "gone").is_empty());
+        assert_eq!(names(&snap, "fresh"), set(&["fresh.md"]));
+        assert_eq!(names(&snap, "kept"), set(&["kept.txt"]));
+        assert_eq!(names(&snap, "moved"), set(&["moved"]));
+        assert!(names(&snap, "inner").len() == 1);
+        // Delta children are refreshed too.
+        fs::remove_file(p.join("fresh.md")).unwrap();
+        live.refresh_folders(&[p]);
+        assert!(names(&live.snapshot(), "fresh").is_empty());
     }
 
     #[test]

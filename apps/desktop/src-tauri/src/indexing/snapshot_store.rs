@@ -6,8 +6,10 @@
 //!   Each save writes the next number and then deletes the older files it can: a snapshot
 //!   still open as a memory map ([`FileIndex::map`], light memory mode) cannot be replaced or
 //!   deleted on Windows, so it is removed by a later save;
-//! - `names.roots.json`: a sidecar `{"version":2,"file":"names.<n>.snap","roots":[...]}`
-//!   naming the current snapshot and the walked roots.
+//! - `names.roots.json`: a sidecar `{"version":2,"file":"names.<n>.snap","roots":[...],
+//!   "journals":[...]}` naming the current snapshot, the walked roots and, when known, the USN
+//!   journal position of each volume the snapshot is current at (light mode replays the
+//!   journal from there at start-up instead of walking, see `journal_replay.rs`).
 //!
 //! Version 1 sidecars (one `names.snap`) are ignored, and `names.snap` is deleted on the next
 //! save: its format is older than this build reads anyway.
@@ -42,6 +44,20 @@ struct Sidecar {
     #[serde(default)]
     file: String,
     roots: Vec<String>,
+    /// Journal positions the snapshot is current at (none: unknown).
+    #[serde(default)]
+    journals: Vec<SavedJournal>,
+}
+
+/// The USN journal position of one volume, saved with a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedJournal {
+    /// Volume, e.g. `C:`.
+    pub volume: String,
+    /// The journal's id (it changes when the journal is recreated).
+    pub journal_id: u64,
+    /// The first USN not reflected in the snapshot.
+    pub next_usn: i64,
 }
 
 /// The number `n` of a file named `names.<n>.snap`.
@@ -142,6 +158,11 @@ impl SnapshotStore {
     }
 
     /// The roots of the stored snapshot, from its sidecar (`None` if missing or unusable).
+    /// The journal positions saved with the current snapshot (empty if none).
+    pub fn saved_journals(&self) -> Vec<SavedJournal> {
+        self.read_sidecar().map(|s| s.journals).unwrap_or_default()
+    }
+
     fn saved_roots(&self) -> Option<Vec<PathBuf>> {
         self.read_sidecar()
             .map(|s| s.roots.into_iter().map(PathBuf::from).collect())
@@ -222,6 +243,16 @@ impl SnapshotStore {
     /// wrote is not written again: that file is named instead. Errors are returned for logging
     /// only.
     pub fn save(&self, snapshot: &IndexSnapshot, roots: &[PathBuf]) -> Result<(), String> {
+        self.save_with_journals(snapshot, roots, &[])
+    }
+
+    /// [`SnapshotStore::save`], recording the journal positions the snapshot is current at.
+    pub fn save_with_journals(
+        &self,
+        snapshot: &IndexSnapshot,
+        roots: &[PathBuf],
+        journals: &[SavedJournal],
+    ) -> Result<(), String> {
         let pending = self
             .pending
             .lock()
@@ -235,11 +266,16 @@ impl SnapshotStore {
                 file
             }
         };
-        self.commit(&file, roots)
+        self.commit(&file, roots, journals)
     }
 
     /// Names `file` (in the store) as the snapshot of `roots`, then deletes older files.
-    fn commit(&self, file: &Path, roots: &[PathBuf]) -> Result<(), String> {
+    fn commit(
+        &self,
+        file: &Path,
+        roots: &[PathBuf],
+        journals: &[SavedJournal],
+    ) -> Result<(), String> {
         let roots_path = self.roots_path();
         let older: Vec<_> = self
             .numbered_files()
@@ -255,6 +291,7 @@ impl SnapshotStore {
             version: SIDECAR_VERSION,
             file,
             roots: root_strings(roots),
+            journals: journals.to_vec(),
         };
         let json = serde_json::to_vec(&sidecar).map_err(|e| e.to_string())?;
         write_atomic(&roots_path, &json)?;
@@ -382,6 +419,22 @@ mod tests {
         let mut left: Vec<_> = store.numbered_files().into_iter().map(|(n, _)| n).collect();
         left.sort_unstable();
         assert_eq!(left, [2]);
+    }
+
+    #[test]
+    fn journal_positions_are_saved_with_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path());
+        let roots = vec![PathBuf::from("/data")];
+        store.save(&sample(), &roots).unwrap();
+        assert!(store.saved_journals().is_empty());
+        let j = vec![SavedJournal {
+            volume: "C:".into(),
+            journal_id: 7,
+            next_usn: 42,
+        }];
+        store.save_with_journals(&sample(), &roots, &j).unwrap();
+        assert_eq!(store.saved_journals(), j);
     }
 
     #[test]

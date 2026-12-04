@@ -31,6 +31,7 @@ mod error;
 pub mod journal;
 pub mod mft;
 pub mod record;
+pub mod replay;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod sys;
@@ -40,6 +41,7 @@ mod volume;
 pub use bus::{BusInfo, BusType, volume_bus};
 pub use error::NtfsError;
 pub use journal::{Change, ChangeBatch, ChangeKind, JournalCursor, JournalInfo, RescanReason};
+pub use replay::{ChangedFolders, JournalReader, ReplayLimits};
 pub use tree::{EntryRef, VolumeTree};
 pub use volume::{EnumOptions, EnumStats, Volume, is_elevated};
 
