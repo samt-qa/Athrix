@@ -1009,22 +1009,57 @@ impl Indexer {
         let Some(store) = self.snapshots.get() else {
             return;
         };
-        let snapshot = {
+        let (live, snapshot) = {
             let core = self.core();
             match &core.live {
-                Some(live) if core.live_roots == roots => live.snapshot(),
+                Some(live) if core.live_roots == roots => (Arc::clone(live), live.snapshot()),
                 _ => return,
             }
         };
         let started = Instant::now();
         match catch_unwind(AssertUnwindSafe(|| store.save(&snapshot, roots))) {
-            Ok(Ok(())) => tracing::info!(
-                elapsed_ms = millis_since(started),
-                path = %store.snapshot_path().display(),
-                "index snapshot saved"
-            ),
+            Ok(Ok(())) => {
+                tracing::info!(
+                    elapsed_ms = millis_since(started),
+                    path = %store.snapshot_path().display(),
+                    "index snapshot saved"
+                );
+                if store.is_mapped() {
+                    self.remap(store, &live, &snapshot, roots);
+                }
+            }
             Ok(Err(e)) => tracing::warn!(error = %e, "cannot save the index snapshot"),
             Err(_) => tracing::error!("saving the index snapshot panicked"),
+        }
+    }
+
+    /// Light memory mode: swaps the base of `live` (whose `saved` snapshot was just stored) for
+    /// the stored file opened as a memory map, so the walked index leaves private memory. Kept
+    /// as is if anything changed since `saved` (the next save maps it).
+    fn remap(
+        &self,
+        store: &SnapshotStore,
+        live: &Arc<LiveIndex>,
+        saved: &IndexSnapshot,
+        roots: &[PathBuf],
+    ) {
+        let Some(mapped) = catch_unwind(AssertUnwindSafe(|| store.load(roots)))
+            .ok()
+            .flatten()
+        else {
+            tracing::warn!("cannot map the saved index snapshot; keeping the index in memory");
+            return;
+        };
+        let core = self.core();
+        let current = core.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, live));
+        if current && live.replace_base_if_at(saved.generation(), mapped) {
+            let view = self.publish(&core, live.snapshot());
+            tracing::info!(
+                generation = view.generation(),
+                "index now read from the mapped snapshot"
+            );
+        } else {
+            tracing::info!("index changed while saving; it stays in memory until the next save");
         }
     }
 
@@ -1750,6 +1785,33 @@ mod tests {
         // The walk's result is saved for the next start-up (wait for the thread to finish).
         assert!(eventually(|| !second.lock().running));
         assert_eq!(store.load(&roots).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn light_mode_reads_the_walked_index_from_the_mapped_snapshot() {
+        let data = tree();
+        let snaps = tempfile::tempdir().unwrap();
+        let roots = vec![data.path().to_path_buf()];
+        let indexer = Arc::new(Indexer::new());
+        indexer
+            .set_snapshot_store(SnapshotStore::new(snaps.path().join("index")).with_mapped(true));
+        let events = run_here(&indexer, &roots, true);
+        assert_eq!(states(&events), [IndexState::Ready]);
+        let view = indexer.index().unwrap();
+        assert!(
+            view.snapshot().base().is_mapped(),
+            "the walked index was swapped for the map"
+        );
+        assert_eq!(view.len(), 5);
+        let paths: Vec<_> = (0..view.len() as u32).map(|id| view.path(id)).collect();
+        assert!(paths.iter().any(|p| p.ends_with("docs/تقرير.pdf")));
+
+        // Changes still apply on top of the mapped base, and a new walk maps again.
+        fs::write(data.path().join("docs/جديد.txt"), b"x").unwrap();
+        run_here(&indexer, &roots, false);
+        let view = indexer.index().unwrap();
+        assert!(view.snapshot().base().is_mapped());
+        assert_eq!(view.len(), 6);
     }
 
     #[test]

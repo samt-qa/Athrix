@@ -228,6 +228,16 @@ export interface DriveSettings {
   includeOnedrive: boolean;
 }
 
+/** How Athrix trades memory for speed (see docs/LIGHT-MODE.md). */
+export type MemoryMode = "fast" | "light";
+
+/** `get_memory_mode` / `set_memory_mode`: the saved choice and the one this run uses. */
+export interface MemoryModeStatus {
+  mode: MemoryMode;
+  /** Differs from `mode` until Athrix restarts. */
+  active: MemoryMode;
+}
+
 /** Header of a preview: name, full path and metadata of the entry. */
 export interface PreviewEntry {
   name: string;
@@ -343,6 +353,8 @@ export interface Commands {
   set_index_roots: [{ roots: string[] | null }, IndexRoots];
   get_drive_settings: [undefined, DriveSettings];
   set_drive_settings: [{ settings: DriveSettings }, DriveSettings];
+  get_memory_mode: [undefined, MemoryModeStatus];
+  set_memory_mode: [{ mode: MemoryMode }, MemoryModeStatus];
   /** `scope`: a root from `IndexStatus.roots` (e.g. "D:\\") to search only there; null = everywhere. */
   /** `searchContent`: plain words also search file contents (a `content:` filter always does). */
   search: [{ query: string; limit: number; requestId: number; scope: string | null; searchContent?: boolean }, SearchResponse];
@@ -493,6 +505,8 @@ export const api = {
   setIndexRoots: (roots: string[] | null) => call("set_index_roots", { roots }),
   getDriveSettings: () => call("get_drive_settings"),
   setDriveSettings: (settings: DriveSettings) => call("set_drive_settings", { settings }),
+  getMemoryMode: () => call("get_memory_mode"),
+  setMemoryMode: (mode: MemoryMode) => call("set_memory_mode", { mode }),
   search: (query: string, limit: number, requestId: number, scope: string | null = null, searchContent = false) =>
     call("search", { query, limit, requestId, scope, searchContent }),
   searchSuggest: (query: string, limit: number, requestId: number, scope: string | null = null, searchContent = false) =>

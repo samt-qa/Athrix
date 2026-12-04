@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::content::{ContentOptions, ContentService};
 use crate::drives::DriveMonitor;
 use crate::indexing::Indexer;
+use crate::memory_mode::MemoryModeStore;
 use crate::preview::PreviewAssets;
 use crate::roots::{DriveSettingsStore, RootsSetting};
 
@@ -21,6 +22,8 @@ pub struct AppState {
     pub roots: RootsSetting,
     /// Whether external (removable, network) drives join "the whole computer" (persisted).
     pub drive_settings: DriveSettingsStore,
+    /// Fast or light memory use (persisted; applies at start-up).
+    pub memory_mode: MemoryModeStore,
     /// The drives seen and the external drives indexed this session (see [`crate::drives`]).
     pub drive_monitor: DriveMonitor,
     /// Cancel flag of the most recent `search` request.
@@ -41,6 +44,7 @@ impl Default for AppState {
             content: ContentService::new(ContentOptions::default()),
             roots: RootsSetting::default(),
             drive_settings: DriveSettingsStore::default(),
+            memory_mode: MemoryModeStore::default(),
             drive_monitor: DriveMonitor::default(),
             search_cancel: Mutex::default(),
             preview_cancel: Mutex::default(),

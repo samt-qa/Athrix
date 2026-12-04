@@ -19,7 +19,7 @@
 // More switches: `?mockBattery` (pauses "on battery" for 8 s at about a third of the way),
 // `?mockContentError` (the content indexer fails), `?mockContentRate=N` (docs per second).
 import type {
-  CommandArgs, CommandName, CommandResult, ContentSnippet, ContentStatus, DriveSettings, Favorite, HistoryEntry, IndexRoots,
+  CommandArgs, CommandName, CommandResult, ContentSnippet, ContentStatus, DriveSettings, Favorite, MemoryModeStatus, HistoryEntry, IndexRoots,
   McpSettings,
   IndexStatus, MatchSource, PreviewBody, PreviewResponse, QueryError, Range16, ResultItem, RowSnippet,
   SavedSearch, SearchResponse, SearchSuggestion, SuggestResponse, Volume,
@@ -45,6 +45,7 @@ const VOLUMES: Volume[] = [
 /** The USB stick of `VOLUMES` (plugged in unless `?mockUsb` pulled it out). */
 const USB = "E:\\";
 let usbPlugged = true;
+let memoryMode: MemoryModeStatus = { mode: "fast", active: "fast" };
 let driveSettings: DriveSettings = { includeRemovable: true, includeNetwork: false, includeOnedrive: true };
 const volumesNow = () => VOLUMES.filter((v) => usbPlugged || v.path !== USB);
 /** Fixed drives, plus the USB stick when the settings take it in (offline while unplugged). */
@@ -1521,6 +1522,13 @@ export async function handle<C extends CommandName>(cmd: C, rawArgs: CommandArgs
       result = { wholeComputer: roots === null, roots: next, offline: offlineOf(next) } satisfies IndexRoots;
       break;
     }
+    case "get_memory_mode":
+      result = { ...memoryMode };
+      break;
+    case "set_memory_mode":
+      memoryMode = { ...memoryMode, mode: args.mode === "light" ? "light" : "fast" };
+      result = { ...memoryMode };
+      break;
     case "get_drive_settings":
       result = { ...driveSettings };
       break;

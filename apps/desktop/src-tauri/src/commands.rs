@@ -17,6 +17,7 @@ use athrix_query::{PlanOptions, SearchPlan};
 use crate::content::{ContentService, StatusSink};
 use crate::drives::{apply_plan, current_plan};
 use crate::indexing::{IndexObserver, IndexView, Indexer, SnapshotStore, StatusListener};
+use crate::memory_mode::{MemoryMode, MemoryModeStatus};
 use crate::model::{
     ContentStatus, IndexState, IndexStatus, PreviewResponse, QueryError, ResultItem, RowSnippet,
     SearchResponse, SearchSuggestion, SuggestResponse,
@@ -176,7 +177,14 @@ pub fn start_default_indexing(app: &AppHandle) {
     let indexer = &state.indexer;
     match app.path().app_data_dir() {
         Ok(dir) => {
-            indexer.set_snapshot_store(SnapshotStore::new(dir.join(SNAPSHOT_DIR)));
+            let mode = state
+                .memory_mode
+                .load_from(dir.join(crate::memory_mode::MEMORY_MODE_FILE));
+            let light = mode == MemoryMode::Light;
+            tracing::info!(?mode, "memory mode");
+            indexer
+                .set_snapshot_store(SnapshotStore::new(dir.join(SNAPSHOT_DIR)).with_mapped(light));
+            state.content.set_light(light);
             state.roots.load_from(dir.join(ROOTS_SETTING_FILE));
             state
                 .drive_settings
@@ -611,6 +619,26 @@ pub fn content_pause(state: State<'_, AppState>) {
 #[tauri::command]
 pub fn content_resume(state: State<'_, AppState>) {
     state.content.resume();
+}
+
+/// The memory-use setting: the saved mode and the one this run uses.
+#[tauri::command]
+pub fn get_memory_mode(state: State<'_, AppState>) -> MemoryModeStatus {
+    state.memory_mode.status()
+}
+
+/// Saves the memory-use setting in `<app_data>/memory-mode.json`; it applies at the next
+/// start. Returns the new status.
+#[tauri::command]
+pub fn set_memory_mode(
+    state: State<'_, AppState>,
+    mode: MemoryMode,
+) -> Result<MemoryModeStatus, String> {
+    state
+        .memory_mode
+        .set(mode)
+        .map_err(|e| format!("cannot save the memory-mode setting: {e}"))?;
+    Ok(state.memory_mode.status())
 }
 
 /// Turns content indexing on or off; saved in `<app_data>/content-indexing.json`. Off stops

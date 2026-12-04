@@ -1,6 +1,6 @@
 import { createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js";
 import { locale, t, type MessageKey } from "../i18n";
-import { api, errorMessage, onContentStatus, usingMock, type AppInfo, type ContentStatus, type DriveSettings } from "../lib/api";
+import { api, errorMessage, onContentStatus, usingMock, type AppInfo, type ContentStatus, type DriveSettings, type MemoryModeStatus } from "../lib/api";
 import { formatCount } from "../lib/format";
 import { clearHistory, historyEnabled, setHistoryEnabled } from "../lib/library";
 import { searchContent, setSearchContent } from "../lib/searchContent";
@@ -116,6 +116,23 @@ export default function SettingsDialog(props: Props) {
       props.onNotice(t("drives.failed", { message: errorMessage(err) }));
     } finally {
       setDrivesBusy(false);
+    }
+  }
+
+  // ---- memory use (applies at the next start) ----
+  const [memory, setMemory] = createSignal<MemoryModeStatus | null>(null);
+  const [memoryBusy, setMemoryBusy] = createSignal(false);
+  onMount(() => {
+    api.getMemoryMode().then(setMemory, (err) => console.warn("memory mode unavailable", err));
+  });
+  async function changeMemory(light: boolean) {
+    setMemoryBusy(true);
+    try {
+      setMemory(await api.setMemoryMode(light ? "light" : "fast"));
+    } catch (err) {
+      props.onNotice(t("memory.failed", { message: errorMessage(err) }));
+    } finally {
+      setMemoryBusy(false);
     }
   }
 
@@ -329,6 +346,24 @@ export default function SettingsDialog(props: Props) {
                           </button>
                         </Show>
                       </div>
+                    </>
+                  )}
+                </Show>
+              </Section>
+              <Section id="set-memory" title={t("memory.title")}>
+                <Show when={memory()} fallback={<p class="settings-hint">{t("drives.loading")}</p>}>
+                  {(m) => (
+                    <>
+                      <SwitchRow
+                        checked={m().mode === "light"}
+                        disabled={memoryBusy()}
+                        onChange={(on) => void changeMemory(on)}
+                        label={t("memory.light")}
+                        hint={t("memory.lightHint")}
+                      />
+                      <Show when={m().mode !== m().active}>
+                        <p class="settings-hint" role="status">{t("memory.restart")}</p>
+                      </Show>
                     </>
                   )}
                 </Show>

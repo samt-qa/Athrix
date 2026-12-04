@@ -33,6 +33,7 @@ pub mod launch_args;
 pub mod library;
 pub mod mcp;
 pub mod memlog;
+pub mod memory_mode;
 pub mod model;
 pub mod pdf_worker;
 pub mod popup;
@@ -165,6 +166,8 @@ pub fn run() {
             commands::get_index_roots,
             commands::set_index_roots,
             drives::get_drive_settings,
+            commands::get_memory_mode,
+            commands::set_memory_mode,
             drives::set_drive_settings,
             commands::search,
             commands::search_suggest,

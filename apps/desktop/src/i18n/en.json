@@ -458,5 +458,10 @@
   "content.enable": "Index file contents",
   "content.searchToo": "Search file contents too",
   "content.searchTooHint": "Plain words search names and contents together. The content: filter always searches contents.",
-  "content.actionFailed": "Could not change content indexing: {message}"
+  "content.actionFailed": "Could not change content indexing: {message}",
+  "memory.title": "Memory use",
+  "memory.light": "Memory saver",
+  "memory.lightHint": "Reads the name index from disk instead of keeping all of it in memory, and indexes contents more slowly. Suited to computers with little memory. The first search after a long idle time may take a moment longer.",
+  "memory.restart": "The change applies after Athrix restarts.",
+  "memory.failed": "Cannot save the setting: {message}"
 }

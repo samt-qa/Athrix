@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use athrix_content_index::{ContentIndex, PathFilter, Snippet};
+use athrix_content_index::{ContentIndex, IndexOptions, PathFilter, Snippet};
 use athrix_daemon::{ContentScheduler, Extractor, NullProbe, Progress, RunState, SchedulerConfig};
 use athrix_extract::Kind;
 use athrix_fs_index::{EntryId, FileIndex, IndexSnapshot, Query as NameQuery, WatchBatch};
@@ -115,6 +115,11 @@ const SETTING_VERSION: u32 = 1;
 pub fn content_extractor() -> Arc<dyn Extractor> {
     crate::pdf_worker::content_extractor()
 }
+
+/// Writer memory budget of the content index in light memory mode (tantivy needs 15 MB).
+const LIGHT_WRITER_BUDGET: usize = 16 << 20;
+/// Text that may wait for the indexing thread in light memory mode.
+const LIGHT_PENDING_TEXT: usize = 8 << 20;
 
 /// Receives every [`ContentStatus`] to emit (throttled).
 pub type StatusSink = Arc<dyn Fn(&ContentStatus) + Send + Sync>;
@@ -221,6 +226,8 @@ pub struct ContentService {
     enabled: AtomicBool,
     user_paused: AtomicBool,
     shut_down: AtomicBool,
+    /// Light memory mode: a small budget (see [`ContentService::set_light`]).
+    light: AtomicBool,
     paths: OnceLock<Paths>,
     index: RwLock<Option<Arc<ContentIndex>>>,
     error: Mutex<Option<String>>,
@@ -248,6 +255,7 @@ impl ContentService {
             enabled: AtomicBool::new(true),
             user_paused: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
+            light: AtomicBool::new(false),
             paths: OnceLock::new(),
             index: RwLock::new(None),
             error: Mutex::new(None),
@@ -263,6 +271,13 @@ impl ContentService {
             emit: Mutex::new(EmitState::default()),
             offline: RwLock::new(Vec::new()),
         })
+    }
+
+    /// Light memory mode (`memory_mode.rs`): one extraction worker, a 16 MB writer budget and
+    /// at most 8 MB of text waiting for the indexing thread. Takes effect when the index is
+    /// opened and the scheduler started, so call it before [`ContentService::configure`].
+    pub fn set_light(&self, light: bool) {
+        self.light.store(light, Ordering::Relaxed);
     }
 
     /// Points the service at the app data folder `app_data`: loads the enabled setting and
@@ -451,7 +466,12 @@ impl ContentService {
             return Some(ix);
         }
         let paths = self.paths.get()?;
-        match ContentIndex::open_or_create(&paths.content_dir) {
+        let mut options = IndexOptions::default();
+        if self.light.load(Ordering::Relaxed) {
+            options.memory_budget = LIGHT_WRITER_BUDGET;
+            options.pending_text_limit = LIGHT_PENDING_TEXT;
+        }
+        match ContentIndex::open_or_create_with(&paths.content_dir, options) {
             Ok(ix) => {
                 if let Some(reason) = ix.rebuilt() {
                     tracing::warn!(
@@ -479,6 +499,9 @@ impl ContentService {
         }
         let index = self.ensure_index()?;
         let mut config = self.options.scheduler.clone();
+        if self.light.load(Ordering::Relaxed) {
+            config.workers = 1;
+        }
         config.start_paused = config.start_paused || self.user_paused.load(Ordering::Relaxed);
         let weak = self.me.clone();
         let mut builder = ContentScheduler::builder(index)

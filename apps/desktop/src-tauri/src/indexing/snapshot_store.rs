@@ -67,7 +67,6 @@ impl SnapshotStore {
 
     /// Opens snapshots as memory maps ([`FileIndex::map`]) when `mapped`, instead of loading
     /// them into memory.
-    #[allow(dead_code)] // Used by the memory-mode setting (LIGHT-MODE.md, stage 2).
     pub fn with_mapped(mut self, mapped: bool) -> Self {
         self.mapped = mapped;
         self
@@ -82,6 +81,11 @@ impl SnapshotStore {
             .filter(|f| snapshot_number(f).is_some())
             .unwrap_or_else(|| "names.0.snap".to_owned());
         self.dir.join(name)
+    }
+
+    /// True if snapshots are opened as memory maps.
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
     }
 
     fn open(&self) -> athrix_core::Result<FileIndex> {
