@@ -807,19 +807,6 @@ impl LiveIndex {
         self.publish(&mut st);
     }
 
-    /// Like [`LiveIndex::replace_base`], but only if nothing changed since the snapshot of
-    /// generation `generation` was taken (no change is lost). Used to swap a base for its saved
-    /// copy opened as a memory map ([`FileIndex::map`]). Returns whether it replaced the base.
-    pub fn replace_base_if_at(&self, generation: u64, base: impl Into<Arc<FileIndex>>) -> bool {
-        let mut st = self.lock();
-        if st.generation != generation {
-            return false;
-        }
-        st.set_base(base.into());
-        self.publish(&mut st);
-        true
-    }
-
     /// Merges the overlay into a new base now (see [`IndexSnapshot::to_file_index`]).
     /// Renumbers all ids. Does nothing without changes.
     pub fn compact(&self) {

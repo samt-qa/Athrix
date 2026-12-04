@@ -1011,63 +1011,75 @@ impl Indexer {
 
     /// Saves the current live index as the snapshot of `roots`, if a store is set and the live
     /// index is of those roots. Failures are only logged.
-    fn save_snapshot(&self, roots: &[PathBuf]) {
+    fn save_snapshot(self: &Arc<Self>, roots: &[PathBuf]) {
         let Some(store) = self.snapshots.get() else {
             return;
         };
         let (live, snapshot) = {
-            let core = self.core();
+            let mut core = self.core();
             match &core.live {
-                Some(live) if core.live_roots == roots => (Arc::clone(live), live.snapshot()),
+                Some(live) if core.live_roots == roots => {
+                    let pair = (Arc::clone(live), live.snapshot());
+                    if store.is_mapped() && core.during_walk.is_none() {
+                        // Light mode swaps in the saved file afterwards: remember what changes
+                        // meanwhile, to apply it on top (as after a walk).
+                        core.during_walk = Some(WalkBuffer::default());
+                    }
+                    pair
+                }
                 _ => return,
             }
         };
         let started = Instant::now();
-        match catch_unwind(AssertUnwindSafe(|| store.save(&snapshot, roots))) {
-            Ok(Ok(())) => {
-                tracing::info!(
-                    elapsed_ms = millis_since(started),
-                    path = %store.snapshot_path().display(),
-                    "index snapshot saved"
-                );
-                // Not needed when the saved file is the mapped base itself (`walk_mapped`).
-                let already = !snapshot.has_changes() && snapshot.base().is_mapped();
-                if store.is_mapped() && !already {
-                    self.remap(store, &live, &snapshot, roots);
-                }
-            }
+        let saved = catch_unwind(AssertUnwindSafe(|| store.save(&snapshot, roots)));
+        match &saved {
+            Ok(Ok(())) => tracing::info!(
+                elapsed_ms = millis_since(started),
+                path = %store.snapshot_path().display(),
+                "index snapshot saved"
+            ),
             Ok(Err(e)) => tracing::warn!(error = %e, "cannot save the index snapshot"),
             Err(_) => tracing::error!("saving the index snapshot panicked"),
         }
+        if !store.is_mapped() {
+            return;
+        }
+        // Not needed when the saved file is the mapped base itself (`walk_mapped`).
+        let already = !snapshot.has_changes() && snapshot.base().is_mapped();
+        if matches!(saved, Ok(Ok(()))) && !already {
+            self.remap(store, &live, roots);
+        } else {
+            self.core().during_walk = None;
+        }
     }
 
-    /// Light memory mode: swaps the base of `live` (whose `saved` snapshot was just stored) for
-    /// the stored file opened as a memory map, so the walked index leaves private memory. Kept
-    /// as is if anything changed since `saved` (the next save maps it).
-    fn remap(
-        &self,
-        store: &SnapshotStore,
-        live: &Arc<LiveIndex>,
-        saved: &IndexSnapshot,
-        roots: &[PathBuf],
-    ) {
-        let Some(mapped) = catch_unwind(AssertUnwindSafe(|| store.load(roots)))
+    /// Light memory mode: replaces `live` (just saved) by the stored file opened as a memory
+    /// map, so the index leaves private memory, then applies the paths that changed while
+    /// saving (buffered like during a walk). Kept as is if the map cannot be opened or `live`
+    /// was replaced meanwhile.
+    fn remap(self: &Arc<Self>, store: &SnapshotStore, live: &Arc<LiveIndex>, roots: &[PathBuf]) {
+        let mapped = catch_unwind(AssertUnwindSafe(|| store.load(roots)))
             .ok()
-            .flatten()
-        else {
-            tracing::warn!("cannot map the saved index snapshot; keeping the index in memory");
+            .flatten();
+        let current = self
+            .core()
+            .live
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(l, live));
+        let Some(mapped) = mapped.filter(|_| current) else {
+            tracing::warn!("cannot swap in the mapped index snapshot; keeping the index in memory");
+            self.core().during_walk = None;
             return;
         };
-        let core = self.core();
-        let current = core.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, live));
-        if current && live.replace_base_if_at(saved.generation(), mapped) {
-            let view = self.publish(&core, live.snapshot());
-            tracing::info!(
+        match self.install_walked(mapped, roots, &[]) {
+            Ok(view) => tracing::info!(
                 generation = view.generation(),
                 "index now read from the mapped snapshot"
-            );
-        } else {
-            tracing::info!("index changed while saving; it stays in memory until the next save");
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot use the mapped index snapshot");
+                self.core().during_walk = None;
+            }
         }
     }
 
@@ -1820,6 +1832,22 @@ mod tests {
         let view = indexer.index().unwrap();
         assert!(view.snapshot().base().is_mapped());
         assert_eq!(view.len(), 6);
+
+        // A change applied to the mapped index is kept when the next save swaps in its file.
+        fs::write(data.path().join("docs/ثالث.txt"), b"x").unwrap();
+        let live = indexer.core().live.clone().unwrap();
+        let session = indexer.core().session;
+        indexer.apply(&live, session, &[data.path().join("docs/ثالث.txt")], false);
+        assert!(indexer.index().unwrap().snapshot().has_changes());
+        indexer.save_snapshot(&roots);
+        let view = indexer.index().unwrap();
+        assert!(
+            view.snapshot().base().is_mapped(),
+            "swapped for the saved file"
+        );
+        assert!(!view.snapshot().has_changes());
+        assert_eq!(view.len(), 7);
+        assert!(indexer.core().during_walk.is_none(), "buffer released");
     }
 
     #[test]
