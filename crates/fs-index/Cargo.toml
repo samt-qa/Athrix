@@ -16,9 +16,11 @@ athrix-ntfs.workspace = true
 athrix-query.workspace = true
 athrix-text-ar.workspace = true
 chrono = { version = "0.4.41", default-features = false, features = ["clock"] }
+bytemuck = "1.25.2"
 crc32fast = "1.5.5"
 globset = "0.4.18"
 memchr = "2.7.4"
+memmap2 = "0.9.12"
 notify.workspace = true
 rayon = "1.10.0"
 thiserror.workspace = true

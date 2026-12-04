@@ -641,7 +641,7 @@ mod tests {
             },
             None,
         );
-        assert_eq!(found, [personal.clone()]);
+        assert_eq!(found, std::slice::from_ref(&personal));
         assert!(onedrive_folders_from(|_| None, None).is_empty());
         // Every account folder of the profile, even one no variable names.
         let work = dir.path().join("OneDrive - Second Org");

@@ -3,11 +3,13 @@
 //! At startup the app loads the last snapshot so results are available immediately, then
 //! re-walks (or, later, replays the NTFS USN journal) in the background.
 //!
-//! # Format (version 2)
+//! # Format (version 3)
 //!
 //! All integers are little-endian. `n` is the entry count, `u` the number of distinct names,
 //! `s`/`m`/`c` the lengths of the size, modification-time and creation-time overflow lists
-//! (see `index.rs` for the layout these columns mirror).
+//! (see `index.rs` for the layout these columns mirror). Every part after the header starts on
+//! an 8-byte boundary (zero padding), so a memory-mapped file can be read in place
+//! ([`FileIndex::map`]).
 //!
 //! | Part | Size | Content |
 //! |---|---|---|
@@ -26,10 +28,11 @@
 //! | original names | bytes | UTF-8 |
 //! | normalized name ends | 4u | `u32` end offset of each distinct normalized name |
 //! | normalized names | bytes | UTF-8 |
-//! | checksum | 4 | CRC-32 (IEEE) of every preceding byte |
+//! | checksum | 4 | CRC-32 (IEEE) of every preceding byte, padding included |
 //!
-//! Version 1 (two per-entry name arenas, `u64` sizes, `i64` modification times and no creation
-//! times) is rejected like any other version, so the app re-walks once after the upgrade.
+//! Version 2 (the same parts without padding) and version 1 (two per-entry name arenas, `u64`
+//! sizes, `i64` modification times and no creation times) are rejected like any other version,
+//! so the app re-walks once after the upgrade.
 //!
 //! A snapshot whose format or normalizer version differs from this build is rejected, so the
 //! caller simply re-walks. Loading validates the whole structure (lengths, offsets, UTF-8
@@ -37,10 +40,12 @@
 //! corrupt or hostile input.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use athrix_core::{Error, Result};
+
+use crate::column::{Column, SharedMap};
 
 use crate::index::{Arena, FLAG_DIR, FLAG_SYMLINK, FileIndex, NO_PARENT, Names, Overflow};
 
@@ -49,7 +54,9 @@ const MAGIC: [u8; 8] = *b"ATHRXIDX";
 /// Version of the on-disk layout. Bump on any change to the format above.
 ///
 /// - 2: distinct names stored once, packed `u32` sizes and times, creation times.
-const FORMAT_VERSION: u32 = 2;
+/// - 3: every section starts on an 8-byte boundary, so columns can be read in place from a
+///   memory-mapped file.
+const FORMAT_VERSION: u32 = 3;
 
 /// Manual epoch mixed into [`normalizer_version`]. Bump it when the name normalization
 /// (`athrix_text_ar::normalize_name_into`) changes, even if the probe strings below catch it.
@@ -82,10 +89,6 @@ const NORMALIZER_PROBES: &[&str] = &[
 
 const HEADER_LEN: u64 = 8 + 4 + 4 + 7 * 8;
 const CHECKSUM_LEN: u64 = 4;
-/// Fixed bytes per entry: name id 4 + parent 4 + flags 1 + size 4 + mtime 4 + ctime 4.
-const BYTES_PER_ENTRY: u64 = 4 + 4 + 1 + 4 + 4 + 4;
-/// Bytes per distinct name: two end offsets.
-const BYTES_PER_NAME: u64 = 4 + 4;
 /// Bytes per overflow item: `u32` id + 8-byte value.
 const BYTES_PER_OVERFLOW: u64 = 4 + 8;
 /// Entries converted per I/O chunk.
@@ -133,7 +136,22 @@ impl FileIndex {
     /// format or normalizer version, or is corrupt. In every such case the caller should
     /// discard it and rebuild the index.
     pub fn load(path: &Path) -> Result<FileIndex> {
-        read_snapshot(path).map_err(|e| Error::io(path, e))
+        read_snapshot(path, false).map_err(|e| Error::io(path, e))
+    }
+
+    /// Like [`FileIndex::load`], but leaves the columns in the memory-mapped file instead of
+    /// copying them: the index then costs almost no private memory, and Windows loads the
+    /// pages a search touches and drops them under memory pressure (light memory mode).
+    ///
+    /// The file is validated in full first, as by `load`. While the index (or any clone of
+    /// it) is alive the file stays open and mapped: on Windows it cannot be replaced, so save
+    /// a newer index under another name. Changing the index (as builders do) copies the
+    /// columns it changes into memory.
+    ///
+    /// # Errors
+    /// As for [`FileIndex::load`].
+    pub fn map(path: &Path) -> Result<FileIndex> {
+        read_snapshot(path, true).map_err(|e| Error::io(path, e))
     }
 }
 
@@ -150,20 +168,87 @@ fn invalid(message: impl Into<String>) -> io::Error {
     )
 }
 
+/// Rounds a section length up to the 8-byte alignment every section starts at.
+fn pad8(len: u64) -> u64 {
+    len.next_multiple_of(8)
+}
+
+/// Sections in file order, after the header.
+#[derive(Clone, Copy)]
+enum Sec {
+    NameIds,
+    Parents,
+    Flags,
+    Sizes,
+    Mtimes,
+    Ctimes,
+    BigSizes,
+    BigMtimes,
+    BigCtimes,
+    OrigEnds,
+    Orig,
+    NormEnds,
+    Norm,
+}
+
+const SECTIONS: usize = 13;
+
+/// The header counts: `n`, `u`, original bytes, normalized bytes, `s`, `m`, `c`.
+type Counts = [u64; 7];
+
+/// Byte length of each section (before padding).
+fn section_lens(c: &Counts) -> [u64; SECTIONS] {
+    let [n, u, orig, norm, s, m, t] = *c;
+    [
+        4 * n,
+        4 * n,
+        n,
+        4 * n,
+        4 * n,
+        4 * n,
+        BYTES_PER_OVERFLOW * s,
+        BYTES_PER_OVERFLOW * m,
+        BYTES_PER_OVERFLOW * t,
+        4 * u,
+        orig,
+        4 * u,
+        norm,
+    ]
+}
+
+/// Start offset of each section and the total file length (checksum included).
+fn layout(c: &Counts) -> ([u64; SECTIONS], u64) {
+    let mut starts = [0; SECTIONS];
+    let mut at = HEADER_LEN;
+    for (start, len) in starts.iter_mut().zip(section_lens(c)) {
+        *start = at;
+        at += pad8(len);
+    }
+    (starts, at + CHECKSUM_LEN)
+}
+
 /// A buffered writer that checksums everything written through it.
 struct HashWriter {
     inner: BufWriter<File>,
     hasher: crc32fast::Hasher,
     buf: Vec<u8>,
+    written: u64,
 }
 
 impl HashWriter {
     fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.hasher.update(bytes);
+        self.written += bytes.len() as u64;
         self.inner.write_all(bytes)
     }
 
-    /// Writes a column chunk by chunk, converting each value with `to_le`.
+    /// Zero bytes up to the next 8-byte boundary.
+    fn pad(&mut self) -> io::Result<()> {
+        let fill = (pad8(self.written) - self.written) as usize;
+        self.put(&[0; 8][..fill])
+    }
+
+    /// Writes a column chunk by chunk, converting each value with `to_le`, then pads.
     fn put_col<T: Copy, const N: usize>(
         &mut self,
         col: &[T],
@@ -178,7 +263,7 @@ impl HashWriter {
             self.put(&buf)?;
         }
         self.buf = buf;
-        Ok(())
+        self.pad()
     }
 }
 
@@ -188,13 +273,6 @@ fn pair(id: u32, value: [u8; 8]) -> [u8; 12] {
     out[..4].copy_from_slice(&id.to_le_bytes());
     out[4..].copy_from_slice(&value);
     out
-}
-
-/// An overflow item as read: `u32` id and the 8-byte value.
-fn split(b: [u8; 12]) -> (u32, [u8; 8]) {
-    let mut v = [0; 8];
-    v.copy_from_slice(&b[4..]);
-    (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), v)
 }
 
 /// True if `ids` increase strictly and stay below `n`.
@@ -213,6 +291,7 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
         inner: BufWriter::with_capacity(IO_BUFFER, file),
         hasher: crc32fast::Hasher::new(),
         buf: Vec::with_capacity(CHUNK * 8),
+        written: 0,
     };
     w.put(&MAGIC)?;
     w.put(&FORMAT_VERSION.to_le_bytes())?;
@@ -232,6 +311,7 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
     w.put_col(&ix.name_ids, u32::to_le_bytes)?;
     w.put_col(&ix.parents, u32::to_le_bytes)?;
     w.put(&ix.flags)?;
+    w.pad()?;
     w.put_col(&ix.sizes, u32::to_le_bytes)?;
     w.put_col(&ix.mtimes, u32::to_le_bytes)?;
     w.put_col(&ix.ctimes, u32::to_le_bytes)?;
@@ -240,7 +320,8 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
     w.put_col(&o.ctimes, |(id, v)| pair(id, v.to_le_bytes()))?;
     for arena in [&ix.names.orig, &ix.names.norm] {
         w.put_col(&arena.ends, u32::to_le_bytes)?;
-        w.put(arena.text.as_bytes())?;
+        w.put(&arena.text)?;
+        w.pad()?;
     }
     let checksum = w.hasher.clone().finalize();
     w.inner.write_all(&checksum.to_le_bytes())?;
@@ -251,93 +332,59 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
-/// A buffered reader that checksums everything read through it.
-struct HashReader {
-    inner: BufReader<File>,
-    hasher: crc32fast::Hasher,
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-impl HashReader {
-    fn take(&mut self, out: &mut [u8]) -> io::Result<()> {
-        self.inner.read_exact(out)?;
-        self.hasher.update(out);
-        Ok(())
-    }
-
-    fn u32(&mut self) -> io::Result<u32> {
-        let mut b = [0; 4];
-        self.take(&mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn u64(&mut self) -> io::Result<u64> {
-        let mut b = [0; 8];
-        self.take(&mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-
-    /// Reads `len` raw bytes. `len` was checked against the file size by the caller.
-    fn bytes(&mut self, len: usize) -> io::Result<Vec<u8>> {
-        let mut v = vec![0; len];
-        self.take(&mut v)?;
-        Ok(v)
-    }
-
-    /// Reads `n` values of `N` bytes each, converting chunk by chunk with `from_le`.
-    fn col<T, const N: usize>(
-        &mut self,
-        n: usize,
-        from_le: impl Fn([u8; N]) -> T,
-    ) -> io::Result<Vec<T>> {
-        let mut out = Vec::with_capacity(n);
-        let mut buf = vec![0; CHUNK.min(n) * N];
-        let mut left = n;
-        while left > 0 {
-            let k = left.min(CHUNK);
-            let bytes = &mut buf[..k * N];
-            self.take(bytes)?;
-            out.extend(bytes.chunks_exact(N).map(|c| {
-                let mut a = [0; N];
-                a.copy_from_slice(c);
-                from_le(a)
-            }));
-            left -= k;
-        }
-        Ok(out)
-    }
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
 }
 
-fn read_snapshot(path: &Path) -> io::Result<FileIndex> {
+/// Reads an overflow list: `len` items of `(u32 id, 8-byte value)` at `start`.
+fn overflow_list<T>(b: &[u8], start: u64, len: u64, from: fn([u8; 8]) -> T) -> Vec<(u32, T)> {
+    b[start as usize..(start + len * BYTES_PER_OVERFLOW) as usize]
+        .chunks_exact(BYTES_PER_OVERFLOW as usize)
+        .map(|c| {
+            let mut v = [0; 8];
+            v.copy_from_slice(&c[4..]);
+            (le_u32(c, 0), from(v))
+        })
+        .collect()
+}
+
+/// Loads a snapshot. With `mapped`, the columns stay in the memory-mapped file; otherwise they
+/// are copied into owned memory and the map is released before returning.
+fn read_snapshot(path: &Path, mapped: bool) -> io::Result<FileIndex> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     if file_len < HEADER_LEN + CHECKSUM_LEN {
         return Err(invalid(format!("file too short ({file_len} bytes)")));
     }
-    let mut r = HashReader {
-        inner: BufReader::with_capacity(IO_BUFFER, file),
-        hasher: crc32fast::Hasher::new(),
-    };
+    let map = SharedMap::new(&file)?;
+    let b = map.bytes();
+    if b.len() as u64 != file_len {
+        return Err(invalid("file changed while it was opened"));
+    }
 
-    let mut magic = [0; 8];
-    r.take(&mut magic)?;
-    if magic != MAGIC {
+    if b[..8] != MAGIC {
         return Err(invalid("not an Athrix index snapshot (bad magic)"));
     }
-    let format = r.u32()?;
+    let format = le_u32(b, 8);
     if format != FORMAT_VERSION {
         return Err(invalid(format!(
             "format version {format}, this build reads {FORMAT_VERSION}"
         )));
     }
-    let normalizer = r.u32()?;
-    if normalizer != normalizer_version() {
+    if le_u32(b, 12) != normalizer_version() {
         return Err(invalid(
             "written with a different name normalizer; rebuild the index",
         ));
     }
-    let mut counts = [0u64; 7];
-    for c in &mut counts {
-        *c = r.u64()?;
+    let mut counts: Counts = [0; 7];
+    for (i, c) in counts.iter_mut().enumerate() {
+        *c = le_u64(b, 16 + 8 * i);
     }
     let [
         count,
@@ -365,54 +412,51 @@ fn read_snapshot(path: &Path) -> io::Result<FileIndex> {
             )));
         }
     }
-    // Checked against the real size before allocating anything, so a forged header cannot
-    // trigger a huge allocation. All terms are bounded above, so this cannot overflow.
-    let expected = HEADER_LEN
-        + count * BYTES_PER_ENTRY
-        + (big_sizes + big_mtimes + big_ctimes) * BYTES_PER_OVERFLOW
-        + distinct * BYTES_PER_NAME
-        + names_len
-        + normalized_len
-        + CHECKSUM_LEN;
+    // All terms are bounded above, so this cannot overflow; checked before reading any
+    // section, so a forged header cannot point outside the file.
+    let (starts, expected) = layout(&counts);
     if expected != file_len {
         return Err(invalid(format!(
             "file is {file_len} bytes, header implies {expected}"
         )));
     }
-    let n = count as usize;
-    let u = distinct as usize;
-
-    let name_ids = r.col(n, u32::from_le_bytes)?;
-    let parents = r.col(n, u32::from_le_bytes)?;
-    let flags = r.bytes(n)?;
-    let sizes = r.col(n, u32::from_le_bytes)?;
-    let mtimes = r.col(n, u32::from_le_bytes)?;
-    let ctimes = r.col(n, u32::from_le_bytes)?;
-    let overflow = Overflow {
-        sizes: r.col(big_sizes as usize, |b| {
-            let (id, v) = split(b);
-            (id, u64::from_le_bytes(v))
-        })?,
-        mtimes: r.col(big_mtimes as usize, |b| {
-            let (id, v) = split(b);
-            (id, i64::from_le_bytes(v))
-        })?,
-        ctimes: r.col(big_ctimes as usize, |b| {
-            let (id, v) = split(b);
-            (id, i64::from_le_bytes(v))
-        })?,
-    };
-    let orig_ends = r.col(u, u32::from_le_bytes)?;
-    let orig = r.bytes(names_len as usize)?;
-    let norm_ends = r.col(u, u32::from_le_bytes)?;
-    let norm = r.bytes(normalized_len as usize)?;
-
-    let computed = r.hasher.clone().finalize();
-    let mut stored = [0; 4];
-    r.inner.read_exact(&mut stored)?;
-    if u32::from_le_bytes(stored) != computed {
+    let body = b.len() - CHECKSUM_LEN as usize;
+    if le_u32(b, body) != crc32fast::hash(&b[..body]) {
         return Err(invalid("checksum mismatch (file is corrupt)"));
     }
+
+    let n = count as usize;
+    let u = distinct as usize;
+    let at = |s: Sec| starts[s as usize] as usize;
+    let col32 = |s: Sec, len: usize| -> io::Result<Column<u32>> {
+        Column::mapped(&map, at(s), len).ok_or_else(|| invalid("misaligned section"))
+    };
+    let col8 = |s: Sec, len: usize| -> io::Result<Column<u8>> {
+        Column::mapped(&map, at(s), len).ok_or_else(|| invalid("section out of bounds"))
+    };
+    let name_ids = col32(Sec::NameIds, n)?;
+    let parents = col32(Sec::Parents, n)?;
+    let flags = col8(Sec::Flags, n)?;
+    let overflow = Overflow {
+        sizes: overflow_list(
+            b,
+            starts[Sec::BigSizes as usize],
+            big_sizes,
+            u64::from_le_bytes,
+        ),
+        mtimes: overflow_list(
+            b,
+            starts[Sec::BigMtimes as usize],
+            big_mtimes,
+            i64::from_le_bytes,
+        ),
+        ctimes: overflow_list(
+            b,
+            starts[Sec::BigCtimes as usize],
+            big_ctimes,
+            i64::from_le_bytes,
+        ),
+    };
 
     // The checksum only catches accidental damage; validate every invariant the index
     // accessors rely on so that no later call can panic.
@@ -445,40 +489,52 @@ fn read_snapshot(path: &Path) -> io::Result<FileIndex> {
         return Err(invalid("overflow list ids out of order or range"));
     }
     let names = Names {
-        orig: arena(orig, orig_ends, "names")?,
-        norm: arena(norm, norm_ends, "normalized names")?,
+        orig: arena(
+            col8(Sec::Orig, names_len as usize)?,
+            col32(Sec::OrigEnds, u)?,
+            "names",
+        )?,
+        norm: arena(
+            col8(Sec::Norm, normalized_len as usize)?,
+            col32(Sec::NormEnds, u)?,
+            "normalized names",
+        )?,
     };
 
-    Ok(FileIndex {
+    let mut ix = FileIndex {
         names,
         name_ids,
         parents,
         flags,
-        sizes,
-        mtimes,
-        ctimes,
+        sizes: col32(Sec::Sizes, n)?,
+        mtimes: col32(Sec::Mtimes, n)?,
+        ctimes: col32(Sec::Ctimes, n)?,
         overflow,
         memos: Default::default(),
-    })
+    };
+    if !mapped {
+        ix.copy_out_of_map();
+    }
+    Ok(ix)
 }
 
-/// Validates and builds a name arena: UTF-8 text, end offsets non-decreasing, on character
-/// boundaries, and the last one equal to the text length.
-fn arena(text: Vec<u8>, ends: Vec<u32>, what: &str) -> io::Result<Arena> {
-    let text = String::from_utf8(text).map_err(|_| invalid(format!("{what} are not UTF-8")))?;
+/// Validates a name arena: UTF-8 text, end offsets non-decreasing, on character boundaries,
+/// and the last one equal to the text length.
+fn arena(text: Column<u8>, ends: Column<u32>, what: &str) -> io::Result<Arena> {
+    let s = std::str::from_utf8(&text).map_err(|_| invalid(format!("{what} are not UTF-8")))?;
     let mut prev = 0u32;
     for (i, &end) in ends.iter().enumerate() {
-        if end < prev || !text.is_char_boundary(end as usize) {
+        if end < prev || !s.is_char_boundary(end as usize) {
             return Err(invalid(format!(
                 "{what}: bad end offset {end} for entry {i}"
             )));
         }
         prev = end;
     }
-    if prev as usize != text.len() {
+    if prev as usize != s.len() {
         return Err(invalid(format!(
             "{what}: offsets end at {prev}, text is {} bytes",
-            text.len()
+            s.len()
         )));
     }
     Ok(Arena { text, ends })
@@ -595,6 +651,41 @@ mod tests {
     }
 
     #[test]
+    fn mapped_index_reads_the_same_and_copies_only_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.athrix");
+        let ix = sample();
+        ix.save(&path).unwrap();
+        let mapped = FileIndex::map(&path).unwrap();
+        assert!(mapped.is_mapped());
+        assert!(!FileIndex::load(&path).unwrap().is_mapped());
+        assert_same(&ix, &mapped);
+        assert_eq!(mapped.heap_bytes(), o_heap(&mapped));
+        let q = crate::Query::parse("تقرير").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            mapped.search(&q, 10, &cancel).unwrap(),
+            ix.search(&q, 10, &cancel).unwrap()
+        );
+        let copy = mapped.clone();
+        assert!(copy.is_mapped());
+        let rebuilt = FileIndex::concat(&[&mapped], |_, _| true);
+        assert!(!rebuilt.is_mapped());
+        assert_same(&ix, &rebuilt);
+        // Saving a mapped index elsewhere works; the mapped file stays readable.
+        let other = dir.path().join("index.2.athrix");
+        mapped.save(&other).unwrap();
+        assert_same(&ix, &FileIndex::load(&other).unwrap());
+    }
+
+    /// Heap bytes of a mapped index: only the overflow lists are owned.
+    fn o_heap(ix: &FileIndex) -> usize {
+        let o = &ix.overflow;
+        o.sizes.capacity() * size_of::<(u32, u64)>()
+            + (o.mtimes.capacity() + o.ctimes.capacity()) * size_of::<(u32, i64)>()
+    }
+
+    #[test]
     fn round_trips_empty_index() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty");
@@ -650,11 +741,26 @@ mod tests {
     #[test]
     fn rejects_structural_damage_even_with_a_valid_checksum() {
         let good = sample_bytes();
-        let n = sample().len();
-        let h = HEADER_LEN as usize;
+        let ix = sample();
+        let o = &ix.overflow;
+        let counts = [
+            ix.len(),
+            ix.names.len(),
+            ix.names.orig.text.len(),
+            ix.names.norm.text.len(),
+            o.sizes.len(),
+            o.mtimes.len(),
+            o.ctimes.len(),
+        ]
+        .map(|c| c as u64);
+        let (starts, total) = layout(&counts);
+        assert_eq!(total, good.len() as u64);
+        let at = |s: Sec| starts[s as usize] as usize;
+        let n = ix.len();
+        let h = at(Sec::NameIds);
 
         // Entry 1 pointing at itself.
-        let parents = h + 4 * n;
+        let parents = at(Sec::Parents);
         let mut b = good.clone();
         b[parents + 4..parents + 8].copy_from_slice(&1u32.to_le_bytes());
         fix_checksum(&mut b);
@@ -667,19 +773,19 @@ mod tests {
         assert!(load_err(&b).contains("invalid name id"));
 
         let mut b = good.clone();
-        b[h + 8 * n] = 0x80;
+        b[at(Sec::Flags)] = 0x80;
         fix_checksum(&mut b);
         assert!(load_err(&b).contains("unknown flags"));
 
         // The size overflow item's id moved out of range.
-        let overflow = h + n * BYTES_PER_ENTRY as usize;
+        let overflow = at(Sec::BigSizes);
         let mut b = good.clone();
         b[overflow..overflow + 4].copy_from_slice(&(n as u32).to_le_bytes());
         fix_checksum(&mut b);
         assert!(load_err(&b).contains("overflow list"));
 
         // First name end moved inside a multi-byte character / past the next one.
-        let ends = overflow + 3 * BYTES_PER_OVERFLOW as usize;
+        let ends = at(Sec::OrigEnds);
         let mut b = good.clone();
         b[ends + 4..ends + 8].copy_from_slice(&10u32.to_le_bytes());
         fix_checksum(&mut b);

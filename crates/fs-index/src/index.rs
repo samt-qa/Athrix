@@ -24,6 +24,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 
+use crate::column::{Column, arena_str};
+
 /// Identifier of an entry in a [`FileIndex`]. Ids are dense (`0..len`) and follow walk order.
 pub type EntryId = u32;
 
@@ -58,13 +60,14 @@ pub struct EntryMeta {
 /// Append-only string arena: all strings are concatenated, `ends[i]` is the end offset of string `i`.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Arena {
-    pub(crate) text: String,
-    pub(crate) ends: Vec<u32>,
+    /// UTF-8 text; every offset in `ends` is a character boundary.
+    pub(crate) text: Column<u8>,
+    pub(crate) ends: Column<u32>,
 }
 
 impl Arena {
     fn push(&mut self, s: &str) {
-        self.text.push_str(s);
+        self.text.vec_mut().extend_from_slice(s.as_bytes());
         let end = u32::try_from(self.text.len()).expect("name arena exceeds 4 GiB");
         self.ends.push(end);
     }
@@ -72,7 +75,7 @@ impl Arena {
     #[inline]
     pub(crate) fn get(&self, i: usize) -> &str {
         let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        &self.text[start..self.ends[i] as usize]
+        arena_str(&self.text, start, self.ends[i] as usize)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -185,12 +188,12 @@ impl std::fmt::Debug for MemoPool {
 #[derive(Debug, Default, Clone)]
 pub struct FileIndex {
     pub(crate) names: Names,
-    pub(crate) name_ids: Vec<u32>,
-    pub(crate) parents: Vec<u32>,
-    pub(crate) flags: Vec<u8>,
-    pub(crate) sizes: Vec<u32>,
-    pub(crate) mtimes: Vec<u32>,
-    pub(crate) ctimes: Vec<u32>,
+    pub(crate) name_ids: Column<u32>,
+    pub(crate) parents: Column<u32>,
+    pub(crate) flags: Column<u8>,
+    pub(crate) sizes: Column<u32>,
+    pub(crate) mtimes: Column<u32>,
+    pub(crate) ctimes: Column<u32>,
     pub(crate) overflow: Overflow,
     pub(crate) memos: MemoPool,
 }
@@ -287,6 +290,30 @@ impl FileIndex {
             path.push(self.name(e));
         }
         path
+    }
+
+    /// True if the index reads its columns from a memory-mapped snapshot
+    /// ([`FileIndex::map`]) rather than from owned memory.
+    pub fn is_mapped(&self) -> bool {
+        self.name_ids.is_mapped()
+    }
+
+    /// Copies every mapped column into owned memory, releasing the map (no-op if owned).
+    pub(crate) fn copy_out_of_map(&mut self) {
+        for arena in [&mut self.names.orig, &mut self.names.norm] {
+            arena.text.vec_mut();
+            arena.ends.vec_mut();
+        }
+        for col in [
+            &mut self.name_ids,
+            &mut self.parents,
+            &mut self.sizes,
+            &mut self.mtimes,
+            &mut self.ctimes,
+        ] {
+            col.vec_mut();
+        }
+        self.flags.vec_mut();
     }
 
     /// Approximate heap memory used by the index, in bytes.

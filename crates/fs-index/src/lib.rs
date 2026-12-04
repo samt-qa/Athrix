@@ -26,6 +26,7 @@
 //! Still to come (see `docs/03-PROGRESS-TRACKER.md`, M1/M2): USN journal replay and general
 //! ranking.
 
+mod column;
 pub mod exclude;
 mod exec;
 mod fuzzy;

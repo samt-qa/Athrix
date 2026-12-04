@@ -252,10 +252,11 @@ fn cut_loaded(full: &FileIndex, guard: &Guard) -> (FileIndex, Vec<bool>) {
 }
 
 /// A streaming reader of the snapshot format written by `FileIndex::save` (`athrix-fs-index`,
-/// `snapshot.rs`, format version 2): header with seven counts, then the per-entry columns name
+/// `snapshot.rs`, format version 3): header with seven counts, then the per-entry columns name
 /// ids, parents, flags, sizes, mtimes, ctimes (`u32` each but flags), the overflow lists of
 /// sizes, mtimes and ctimes (`(u32 id, 8-byte value)`, ids increasing), the distinct original
-/// names (end offsets, then text), the distinct normalized names, CRC-32. Each needed column
+/// names (end offsets, then text), the distinct normalized names, CRC-32, every part padded to
+/// start on an 8-byte boundary. Each needed column
 /// gets its own buffered reader, so the entries are read in one pass without holding any
 /// column; only the distinct original names (end offsets and text) are held while reading,
 /// since any entry may use any of them.
@@ -270,12 +271,9 @@ mod stream {
 
     const MAGIC: [u8; 8] = *b"ATHRXIDX";
     /// The only format version this reader knows.
-    const FORMAT_VERSION: u32 = 2;
+    const FORMAT_VERSION: u32 = 3;
     const HEADER_LEN: u64 = 8 + 4 + 4 + 7 * 8;
     const CHECKSUM_LEN: u64 = 4;
-    /// Name id 4 + parent 4 + flags 1 + size 4 + mtime 4 + ctime 4.
-    const BYTES_PER_ENTRY: u64 = 21;
-    const BYTES_PER_NAME: u64 = 4 + 4;
     const BYTES_PER_OVERFLOW: u64 = 4 + 8;
     const NO_PARENT: u32 = u32::MAX;
     const KNOWN_FLAGS: u8 = 0b11;
@@ -312,39 +310,75 @@ mod stream {
         Ok(u32::from_le_bytes(bytes(r)?))
     }
 
-    /// Where each part of a snapshot starts (from its header counts).
+    /// Where each part of a snapshot starts (from its header counts). Every part starts on
+    /// an 8-byte boundary (format version 3).
     struct Layout {
         /// Entries.
         n: u64,
         /// Distinct names.
         u: u64,
         names_len: u64,
-        /// Overflow list lengths: sizes, mtimes, ctimes.
-        big: [u64; 3],
+        /// Start of each part in file order: name ids, parents, flags, sizes, mtimes, ctimes,
+        /// three overflow lists, original name ends, original names, normalized name ends,
+        /// normalized names.
+        starts: [u64; 13],
+        /// File length implied by the counts, checksum included.
+        total: u64,
     }
 
     impl Layout {
+        fn new(counts: [u64; 7]) -> Layout {
+            let [n, u, names_len, normalized_len, s, m, c] = counts;
+            let o = BYTES_PER_OVERFLOW;
+            let lens = [
+                4 * n,
+                4 * n,
+                n,
+                4 * n,
+                4 * n,
+                4 * n,
+                o * s,
+                o * m,
+                o * c,
+                4 * u,
+                names_len,
+                4 * u,
+                normalized_len,
+            ];
+            let mut starts = [0; 13];
+            let mut at = HEADER_LEN;
+            for (start, len) in starts.iter_mut().zip(lens) {
+                *start = at;
+                at += len.next_multiple_of(8);
+            }
+            Layout {
+                n,
+                u,
+                names_len,
+                starts,
+                total: at + CHECKSUM_LEN,
+            }
+        }
+
         /// Start of per-entry column `k` (0 name ids, 1 parents, 2 flags, 3 sizes, 4 mtimes,
         /// 5 ctimes).
         fn column(&self, k: usize) -> u64 {
-            const STARTS: [u64; 6] = [0, 4, 8, 9, 13, 17];
-            HEADER_LEN + STARTS[k] * self.n
+            self.starts[k]
         }
 
-        /// Start of overflow list `k` (0 sizes, 1 mtimes, 2 ctimes; 3 is the end of the lists).
+        /// Start of overflow list `k` (0 sizes, 1 mtimes, 2 ctimes).
         fn overflow(&self, k: usize) -> u64 {
-            let before: u64 = self.big[..k].iter().sum();
-            HEADER_LEN + BYTES_PER_ENTRY * self.n + BYTES_PER_OVERFLOW * before
+            self.starts[6 + k]
         }
 
         /// Start of the original names' end offsets.
         fn name_ends(&self) -> u64 {
-            self.overflow(3)
+            self.starts[9]
         }
 
         /// Start of the original names' text.
         fn names(&self) -> u64 {
-            self.name_ends() + 4 * self.u
+            self.starts[10]
         }
     }
 
@@ -477,7 +511,7 @@ mod stream {
             )));
         }
         let mut text = vec![0; at.names_len as usize];
-        r.read_exact(&mut text)?;
+        section(file, at.names())?.read_exact(&mut text)?;
         Ok((ends, text))
     }
 
@@ -513,24 +547,13 @@ mod stream {
             return Err(invalid("overflow list longer than the entries"));
         }
         // All terms are bounded above, so this cannot overflow.
-        let expected = HEADER_LEN
-            + n * BYTES_PER_ENTRY
-            + (s + m + c) * BYTES_PER_OVERFLOW
-            + u * BYTES_PER_NAME
-            + names_len
-            + normalized_len
-            + CHECKSUM_LEN;
+        let at = Layout::new(counts);
+        let expected = at.total;
         if expected != file_len {
             return Err(invalid(format!(
                 "file is {file_len} bytes, header implies {expected}"
             )));
         }
-        let at = Layout {
-            n,
-            u,
-            names_len,
-            big: [s, m, c],
-        };
 
         if all_roots_allowed(file, &at, guard)? {
             // Everything is kept: the plain loader is faster (no names normalized again). It
@@ -852,10 +875,10 @@ mod tests {
         }
     }
 
-    /// Offset of entry `entry`'s parent in a snapshot of `count` entries (format v2: a
-    /// 72-byte header, then the name ids, then the parents).
+    /// Offset of entry `entry`'s parent in a snapshot of `count` entries (format v3: a
+    /// 72-byte header, then the name ids padded to 8 bytes, then the parents).
     fn stream_parent_offset(entry: usize, count: usize) -> usize {
-        72 + 4 * count + 4 * entry
+        72 + (4 * count).next_multiple_of(8) + 4 * entry
     }
 
     #[test]

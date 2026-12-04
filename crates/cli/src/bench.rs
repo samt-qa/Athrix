@@ -176,6 +176,7 @@ fn bench_names(args: &[String]) -> Result<std::process::ExitCode, CliError> {
     let mut rounds = 5usize;
     let mut limit = APP_LIMIT;
     let mut snapshot: Option<PathBuf> = None;
+    let mut mapped = false;
     let mut typing: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -185,6 +186,7 @@ fn bench_names(args: &[String]) -> Result<std::process::ExitCode, CliError> {
                     .parse()
                     .map_err(|_| usage("--rounds needs a number"))?;
             }
+            "--map" => mapped = true,
             "--query" => typing.push(value(&mut it, "--query")?.to_string()),
             "--limit" => {
                 limit = value(&mut it, "--limit")?
@@ -200,8 +202,13 @@ fn bench_names(args: &[String]) -> Result<std::process::ExitCode, CliError> {
 
     let rss0 = rss_bytes().unwrap_or(0);
     let t = Instant::now();
-    let index = FileIndex::load(&snapshot)?;
+    let index = if mapped {
+        FileIndex::map(&snapshot)?
+    } else {
+        FileIndex::load(&snapshot)?
+    };
     let load = t.elapsed();
+    println!("mode: {}", if mapped { "mapped" } else { "loaded" });
     let rss1 = rss_bytes().unwrap_or(0);
     let n = index.len();
     let per_m = |b: u64| mib(b) * 1_000_000.0 / n.max(1) as f64;
