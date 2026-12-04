@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 
 use crate::column::{Column, arena_str};
+use crate::live::PathTable;
 
 /// Identifier of an entry in a [`FileIndex`]. Ids are dense (`0..len`) and follow walk order.
 pub type EntryId = u32;
@@ -196,6 +197,9 @@ pub struct FileIndex {
     pub(crate) ctimes: Column<u32>,
     pub(crate) overflow: Overflow,
     pub(crate) memos: MemoPool,
+    /// The path table read from a mapped snapshot, so [`crate::LiveIndex`] need not build it
+    /// in private memory. `None` for built and loaded indexes.
+    pub(crate) paths: Option<PathTable>,
 }
 
 impl FileIndex {
@@ -314,6 +318,7 @@ impl FileIndex {
             col.vec_mut();
         }
         self.flags.vec_mut();
+        self.paths = None;
     }
 
     /// Approximate heap memory used by the index, in bytes.

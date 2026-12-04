@@ -7,7 +7,9 @@
 //!
 //! All integers are little-endian. `n` is the entry count, `u` the number of distinct names,
 //! `s`/`m`/`c` the lengths of the size, modification-time and creation-time overflow lists
-//! (see `index.rs` for the layout these columns mirror). Every part after the header starts on
+//! (see `index.rs` for the layout these columns mirror), `k`/`f` the lengths of the path table's
+//! children and child ranges (the `LiveIndex` path lookup, `live.rs`; it is only read back by
+//! [`FileIndex::map`], a loaded index builds its own). Every part after the header starts on
 //! an 8-byte boundary (zero padding), so a memory-mapped file can be read in place
 //! ([`FileIndex::map`]).
 //!
@@ -16,7 +18,7 @@
 //! | magic | 8 | `ATHRXIDX` |
 //! | format version | 4 | `u32`, currently [`FORMAT_VERSION`] |
 //! | normalizer version | 4 | `u32`, see [`normalizer_version`] |
-//! | counts | 7 × 8 | `u64` each: `n`, `u`, original-names bytes, normalized-names bytes, `s`, `m`, `c` |
+//! | counts | 9 × 8 | `u64` each: `n`, `u`, original-names bytes, normalized-names bytes, `s`, `m`, `c`, `k`, `f` |
 //! | name ids | 4n | `u32` per entry, `< u` |
 //! | parents | 4n | `u32` per entry, `u32::MAX` for a root |
 //! | flags | n | `u8` per entry (bit 0 directory, bit 1 symlink) |
@@ -28,6 +30,11 @@
 //! | original names | bytes | UTF-8 |
 //! | normalized name ends | 4u | `u32` end offset of each distinct normalized name |
 //! | normalized names | bytes | UTF-8 |
+//! | path table: children | 4k | `u32` ids of the entries with a parent, grouped by parent, by name hash |
+//! | path table: folder bitmap | 8 × ⌈n/64⌉ | `u64` words, bit `p` set if entry `p` has children |
+//! | path table: ranks | 4 × ⌈n/64⌉ | `u32` set bits before each bitmap word |
+//! | path table: child ranges | 4f | `u32` bounds into the children, one per folder plus the end |
+//! | path table: name hashes | 4u | `u32` hash of each distinct case-folded original name |
 //! | checksum | 4 | CRC-32 (IEEE) of every preceding byte, padding included |
 //!
 //! Version 2 (the same parts without padding) and version 1 (two per-entry name arenas, `u64`
@@ -48,6 +55,7 @@ use athrix_core::{Error, Result};
 use crate::column::{Column, SharedMap};
 
 use crate::index::{Arena, FLAG_DIR, FLAG_SYMLINK, FileIndex, NO_PARENT, Names, Overflow};
+use crate::live::PathTable;
 
 const MAGIC: [u8; 8] = *b"ATHRXIDX";
 
@@ -87,7 +95,7 @@ const NORMALIZER_PROBES: &[&str] = &[
     "\u{628}\u{FE77} \u{FE71}",
 ];
 
-const HEADER_LEN: u64 = 8 + 4 + 4 + 7 * 8;
+const HEADER_LEN: u64 = 8 + 4 + 4 + 9 * 8;
 const CHECKSUM_LEN: u64 = 4;
 /// Bytes per overflow item: `u32` id + 8-byte value.
 const BYTES_PER_OVERFLOW: u64 = 4 + 8;
@@ -106,6 +114,8 @@ fn normalizer_version() -> u32 {
     for probe in NORMALIZER_PROBES {
         athrix_text_ar::normalize_name_into(probe, &mut buf);
         h.update(buf.as_bytes());
+        // The saved path table hashes case-folded names (which differs per platform).
+        h.update(&crate::live::short_hash(probe).to_le_bytes());
         h.update(&[0]);
     }
     h.finalize()
@@ -189,16 +199,23 @@ enum Sec {
     Orig,
     NormEnds,
     Norm,
+    Kids,
+    HasKids,
+    Ranks,
+    Start,
+    Hashes,
 }
 
-const SECTIONS: usize = 13;
+const SECTIONS: usize = 18;
 
-/// The header counts: `n`, `u`, original bytes, normalized bytes, `s`, `m`, `c`.
-type Counts = [u64; 7];
+/// The header counts: `n`, `u`, original bytes, normalized bytes, `s`, `m`, `c`, then the
+/// path table's `k` (children) and `f` (child-range bounds).
+type Counts = [u64; 9];
 
 /// Byte length of each section (before padding).
 fn section_lens(c: &Counts) -> [u64; SECTIONS] {
-    let [n, u, orig, norm, s, m, t] = *c;
+    let [n, u, orig, norm, s, m, t, k, f] = *c;
+    let words = n.div_ceil(64);
     [
         4 * n,
         4 * n,
@@ -213,6 +230,11 @@ fn section_lens(c: &Counts) -> [u64; SECTIONS] {
         orig,
         4 * u,
         norm,
+        4 * k,
+        8 * words,
+        4 * words,
+        4 * f,
+        4 * u,
     ]
 }
 
@@ -297,6 +319,7 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
     w.put(&FORMAT_VERSION.to_le_bytes())?;
     w.put(&normalizer_version().to_le_bytes())?;
     let o = &ix.overflow;
+    let table = PathTable::of(ix);
     for count in [
         ix.len(),
         ix.names.len(),
@@ -305,6 +328,8 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
         o.sizes.len(),
         o.mtimes.len(),
         o.ctimes.len(),
+        table.kids.len(),
+        table.start.len(),
     ] {
         w.put(&(count as u64).to_le_bytes())?;
     }
@@ -323,6 +348,11 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
         w.put(&arena.text)?;
         w.pad()?;
     }
+    w.put_col(&table.kids, u32::to_le_bytes)?;
+    w.put_col(&table.has_kids, u64::to_le_bytes)?;
+    w.put_col(&table.ranks, u32::to_le_bytes)?;
+    w.put_col(&table.start, u32::to_le_bytes)?;
+    w.put_col(&table.hashes, u32::to_le_bytes)?;
     let checksum = w.hasher.clone().finalize();
     w.inner.write_all(&checksum.to_le_bytes())?;
     let file = w
@@ -382,7 +412,7 @@ fn read_snapshot(path: &Path, mapped: bool) -> io::Result<FileIndex> {
             "written with a different name normalizer; rebuild the index",
         ));
     }
-    let mut counts: Counts = [0; 7];
+    let mut counts: Counts = [0; 9];
     for (i, c) in counts.iter_mut().enumerate() {
         *c = le_u64(b, 16 + 8 * i);
     }
@@ -394,6 +424,8 @@ fn read_snapshot(path: &Path, mapped: bool) -> io::Result<FileIndex> {
         big_sizes,
         big_mtimes,
         big_ctimes,
+        kids_len,
+        bounds_len,
     ] = counts;
     if count >= u64::from(NO_PARENT) || distinct >= u64::from(u32::MAX) {
         return Err(invalid(format!(
@@ -404,6 +436,11 @@ fn read_snapshot(path: &Path, mapped: bool) -> io::Result<FileIndex> {
         if len > u64::from(u32::MAX) {
             return Err(invalid(format!("name arena of {len} bytes exceeds 4 GiB")));
         }
+    }
+    if kids_len > count || bounds_len > count + 1 {
+        return Err(invalid(format!(
+            "path table of {kids_len} children and {bounds_len} bounds for {count} entries"
+        )));
     }
     for len in [big_sizes, big_mtimes, big_ctimes] {
         if len > count {
@@ -501,7 +538,28 @@ fn read_snapshot(path: &Path, mapped: bool) -> io::Result<FileIndex> {
         )?,
     };
 
+    // A loaded index builds its table where it is used (`LiveIndex`), so only a mapped one
+    // keeps the saved table, which then costs no private memory either.
+    let paths = if mapped {
+        let words = n.div_ceil(64);
+        let table = PathTable {
+            kids: col32(Sec::Kids, kids_len as usize)?,
+            has_kids: Column::mapped(&map, at(Sec::HasKids), words)
+                .ok_or_else(|| invalid("misaligned section"))?,
+            ranks: col32(Sec::Ranks, words)?,
+            start: col32(Sec::Start, bounds_len as usize)?,
+            hashes: col32(Sec::Hashes, u)?,
+        };
+        table
+            .check(n, u)
+            .map_err(|e| invalid(format!("path table: {e}")))?;
+        Some(table)
+    } else {
+        None
+    };
+
     let mut ix = FileIndex {
+        paths,
         names,
         name_ids,
         parents,
@@ -692,7 +750,8 @@ mod tests {
         FileIndex::default().save(&path).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().len(),
-            HEADER_LEN + CHECKSUM_LEN
+            // The path table's one child-range bound (padded).
+            HEADER_LEN + 8 + CHECKSUM_LEN
         );
         assert!(FileIndex::load(&path).unwrap().is_empty());
     }
@@ -742,17 +801,10 @@ mod tests {
     fn rejects_structural_damage_even_with_a_valid_checksum() {
         let good = sample_bytes();
         let ix = sample();
-        let o = &ix.overflow;
-        let counts = [
-            ix.len(),
-            ix.names.len(),
-            ix.names.orig.text.len(),
-            ix.names.norm.text.len(),
-            o.sizes.len(),
-            o.mtimes.len(),
-            o.ctimes.len(),
-        ]
-        .map(|c| c as u64);
+        let mut counts: Counts = [0; 9];
+        for (i, c) in counts.iter_mut().enumerate() {
+            *c = le_u64(&good, 16 + 8 * i);
+        }
         let (starts, total) = layout(&counts);
         assert_eq!(total, good.len() as u64);
         let at = |s: Sec| starts[s as usize] as usize;
@@ -803,6 +855,45 @@ mod tests {
         assert!(load_err(&b).contains("header implies"));
     }
 
+    #[test]
+    fn mapped_index_keeps_the_saved_path_table_and_checks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ix");
+        let ix = sample();
+        ix.save(&path).unwrap();
+        let mapped = FileIndex::map(&path).unwrap();
+        assert_eq!(mapped.paths, Some(PathTable::of(&ix)));
+        assert!(FileIndex::load(&path).unwrap().paths.is_none());
+        // Windows refuses to overwrite a mapped file: release it first.
+        drop(mapped);
+
+        let good = fs::read(&path).unwrap();
+        let mut counts: Counts = [0; 9];
+        for (i, c) in counts.iter_mut().enumerate() {
+            *c = le_u64(&good, 16 + 8 * i);
+        }
+        let (starts, _) = layout(&counts);
+        let map_err = |b: &[u8]| {
+            fs::write(&path, b).unwrap();
+            match FileIndex::map(&path) {
+                Ok(_) => panic!("damaged path table was accepted"),
+                Err(e) => e.to_string(),
+            }
+        };
+        // A child id past the entries.
+        let mut b = good.clone();
+        let kids = starts[Sec::Kids as usize] as usize;
+        b[kids..kids + 4].copy_from_slice(&99u32.to_le_bytes());
+        fix_checksum(&mut b);
+        assert!(map_err(&b).contains("child id"));
+        // A folder bit set without a range.
+        let mut b = good.clone();
+        let bits = starts[Sec::HasKids as usize] as usize;
+        b[bits] ^= 0x40;
+        fix_checksum(&mut b);
+        assert!(map_err(&b).contains("path table"));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -830,6 +921,17 @@ mod tests {
                 for id in 0..ix.len() as u32 {
                     let _ = (ix.path(id), ix.meta(id), ix.normalized_name(id));
                 }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ix");
+            fs::write(&path, &b).unwrap();
+            if let Ok(ix) = FileIndex::map(&path) {
+                let live = crate::LiveIndex::new(ix, &crate::WalkOptions::new(["D:/Data"])).unwrap();
+                let snap = live.snapshot();
+                for id in 0..snap.len() as u32 {
+                    let _ = snap.path(id);
+                }
+                live.apply_paths(&["D:/Data/x/y", "D:/Data/مُحَاضَرَات"]);
             }
         }
     }

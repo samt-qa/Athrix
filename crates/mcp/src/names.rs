@@ -252,7 +252,7 @@ fn cut_loaded(full: &FileIndex, guard: &Guard) -> (FileIndex, Vec<bool>) {
 }
 
 /// A streaming reader of the snapshot format written by `FileIndex::save` (`athrix-fs-index`,
-/// `snapshot.rs`, format version 3): header with seven counts, then the per-entry columns name
+/// `snapshot.rs`, format version 3): header with nine counts, then the per-entry columns name
 /// ids, parents, flags, sizes, mtimes, ctimes (`u32` each but flags), the overflow lists of
 /// sizes, mtimes and ctimes (`(u32 id, 8-byte value)`, ids increasing), the distinct original
 /// names (end offsets, then text), the distinct normalized names, CRC-32, every part padded to
@@ -272,7 +272,7 @@ mod stream {
     const MAGIC: [u8; 8] = *b"ATHRXIDX";
     /// The only format version this reader knows.
     const FORMAT_VERSION: u32 = 3;
-    const HEADER_LEN: u64 = 8 + 4 + 4 + 7 * 8;
+    const HEADER_LEN: u64 = 8 + 4 + 4 + 9 * 8;
     const CHECKSUM_LEN: u64 = 4;
     const BYTES_PER_OVERFLOW: u64 = 4 + 8;
     const NO_PARENT: u32 = u32::MAX;
@@ -320,15 +320,17 @@ mod stream {
         names_len: u64,
         /// Start of each part in file order: name ids, parents, flags, sizes, mtimes, ctimes,
         /// three overflow lists, original name ends, original names, normalized name ends,
-        /// normalized names.
-        starts: [u64; 13],
+        /// normalized names, then the path table (children, folder bitmap, ranks, child-range
+        /// bounds, name hashes), which this reader does not use.
+        starts: [u64; 18],
         /// File length implied by the counts, checksum included.
         total: u64,
     }
 
     impl Layout {
-        fn new(counts: [u64; 7]) -> Layout {
-            let [n, u, names_len, normalized_len, s, m, c] = counts;
+        fn new(counts: [u64; 9]) -> Layout {
+            let [n, u, names_len, normalized_len, s, m, c, k, f] = counts;
+            let words = n.div_ceil(64);
             let o = BYTES_PER_OVERFLOW;
             let lens = [
                 4 * n,
@@ -344,8 +346,13 @@ mod stream {
                 names_len,
                 4 * u,
                 normalized_len,
+                4 * k,
+                8 * words,
+                4 * words,
+                4 * f,
+                4 * u,
             ];
-            let mut starts = [0; 13];
+            let mut starts = [0; 18];
             let mut at = HEADER_LEN;
             for (start, len) in starts.iter_mut().zip(lens) {
                 *start = at;
@@ -529,12 +536,12 @@ mod stream {
             return Ok(None);
         }
         let _normalizer = bytes::<4>(&mut head)?;
-        let mut counts = [0u64; 7];
+        let mut counts = [0u64; 9];
         for c in &mut counts {
             *c = u64::from_le_bytes(bytes(&mut head)?);
         }
         drop(head);
-        let [n, u, names_len, normalized_len, s, m, c] = counts;
+        let [n, u, names_len, normalized_len, s, m, c, k, f] = counts;
         if n >= u64::from(NO_PARENT) || u >= u64::from(u32::MAX) {
             return Err(invalid(format!(
                 "entry count {n} or name count {u} out of range"
@@ -542,6 +549,9 @@ mod stream {
         }
         if names_len > u64::from(u32::MAX) || normalized_len > u64::from(u32::MAX) {
             return Err(invalid("name arena exceeds 4 GiB"));
+        }
+        if k > n || f > n + 1 {
+            return Err(invalid("path table longer than the entries"));
         }
         if [s, m, c].iter().any(|&len| len > n) {
             return Err(invalid("overflow list longer than the entries"));
@@ -876,9 +886,9 @@ mod tests {
     }
 
     /// Offset of entry `entry`'s parent in a snapshot of `count` entries (format v3: a
-    /// 72-byte header, then the name ids padded to 8 bytes, then the parents).
+    /// 88-byte header, then the name ids padded to 8 bytes, then the parents).
     fn stream_parent_offset(entry: usize, count: usize) -> usize {
-        72 + (4 * count).next_multiple_of(8) + 4 * entry
+        88 + (4 * count).next_multiple_of(8) + 4 * entry
     }
 
     #[test]

@@ -29,7 +29,7 @@ const USAGE: &str = "usage:
       --no-default-excludes is given.
   athrix search <SNAPSHOT> <QUERY>... [--limit N]
       load a snapshot written by `index --save` and print the matching paths
-  athrix bench names <SNAPSHOT> [--map] [--rounds N] [--limit N] [--query TEXT]...
+  athrix bench names <SNAPSHOT> [--map] [--live] [--rounds N] [--limit N] [--query TEXT]...
       load a snapshot (read only) and time realistic typing, keystroke by keystroke
       (--query: type these texts instead of the built-in list)
   athrix bench content <ROOT>... --index-dir DIR [--max-files N] [--max-bytes N]

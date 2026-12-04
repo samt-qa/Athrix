@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use athrix_content_index::{ContentIndex, FileMeta, IndexOptions};
 use athrix_extract::{Kind, Limits};
-use athrix_fs_index::{FileIndex, Query, WalkOptions, walk};
+use athrix_fs_index::{FileIndex, LiveIndex, Query, WalkOptions, walk};
 use athrix_query::{PlanOptions, SearchPlan};
 use athrix_ranking::{Closures, ContentHit, ExecOptions, NameHit, NameResults, execute};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
@@ -177,6 +177,7 @@ fn bench_names(args: &[String]) -> Result<std::process::ExitCode, CliError> {
     let mut limit = APP_LIMIT;
     let mut snapshot: Option<PathBuf> = None;
     let mut mapped = false;
+    let mut live = false;
     let mut typing: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -187,6 +188,7 @@ fn bench_names(args: &[String]) -> Result<std::process::ExitCode, CliError> {
                     .map_err(|_| usage("--rounds needs a number"))?;
             }
             "--map" => mapped = true,
+            "--live" => live = true,
             "--query" => typing.push(value(&mut it, "--query")?.to_string()),
             "--limit" => {
                 limit = value(&mut it, "--limit")?
@@ -209,6 +211,20 @@ fn bench_names(args: &[String]) -> Result<std::process::ExitCode, CliError> {
     };
     let load = t.elapsed();
     println!("mode: {}", if mapped { "mapped" } else { "loaded" });
+    let index = std::sync::Arc::new(index);
+    // What the app holds next to the index: the live wrapper and its path lookup table.
+    let _live = if live {
+        let roots: Vec<PathBuf> = (0..index.len() as u32)
+            .filter(|&id| index.parent(id).is_none())
+            .map(|id| PathBuf::from(index.name(id)))
+            .collect();
+        let t = Instant::now();
+        let l = LiveIndex::new(std::sync::Arc::clone(&index), &WalkOptions::new(&roots))?;
+        println!("live index: {:.2} ms", ms(t.elapsed()));
+        Some(l)
+    } else {
+        None
+    };
     let rss1 = rss_bytes().unwrap_or(0);
     let n = index.len();
     let per_m = |b: u64| mib(b) * 1_000_000.0 / n.max(1) as f64;

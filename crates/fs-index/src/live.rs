@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use athrix_core::Result;
 use rayon::prelude::*;
 
+use crate::column::Column;
 use crate::index::{EntryId, EntryMeta, FileIndex, IndexBuilder, NO_PARENT, NameRemap};
 use crate::search::{Query, bit_is_set};
 use crate::walk::{Scope, WalkOptions, is_expected_error, key_has_prefix, path_key};
@@ -448,7 +449,7 @@ fn fold_hash(name: &str) -> u64 {
 }
 
 /// [`fold_hash`] truncated to 32 bits (collisions only cost a name comparison).
-fn short_hash(name: &str) -> u32 {
+pub(crate) fn short_hash(name: &str) -> u32 {
     let h = fold_hash(name);
     (h ^ (h >> 32)) as u32
 }
@@ -458,31 +459,39 @@ fn short_hash(name: &str) -> u32 {
 struct Lookup {
     /// Root key, root id, and number of path components of the root's name.
     roots: Vec<(String, EntryId, usize)>,
-    /// Every entry with a parent, grouped by parent (in id order), each group sorted by name
-    /// hash.
-    kids: Vec<u32>,
-    /// Bit `p` is set if entry `p` has children: only those get a `start` (a tenth of the
-    /// entries are folders), found by rank.
-    has_kids: Vec<u64>,
-    /// Set bits of `has_kids` before each of its words.
-    ranks: Vec<u32>,
-    /// `kids[start[r]..start[r + 1]]` are the children of the `r`-th entry with children.
-    start: Vec<u32>,
-    /// Folded-name hash (truncated) of each distinct name of the base, so binary searches
-    /// never hash names (equal names share one hash: a third of the per-entry cost).
-    hashes: Vec<u32>,
+    t: PathTable,
 }
 
-impl Lookup {
-    fn build(ix: &FileIndex) -> Self {
+/// The per-entry part of a [`Lookup`]: saved in snapshots, so a mapped index does not
+/// rebuild it in private memory (see `snapshot.rs`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct PathTable {
+    /// Every entry with a parent, grouped by parent (in id order), each group sorted by name
+    /// hash.
+    pub(crate) kids: Column<u32>,
+    /// Bit `p` is set if entry `p` has children: only those get a `start` (a tenth of the
+    /// entries are folders), found by rank.
+    pub(crate) has_kids: Column<u64>,
+    /// Set bits of `has_kids` before each of its words.
+    pub(crate) ranks: Column<u32>,
+    /// `kids[start[r]..start[r + 1]]` are the children of the `r`-th entry with children.
+    pub(crate) start: Column<u32>,
+    /// Folded-name hash (truncated) of each distinct name of the base, so binary searches
+    /// never hash names (equal names share one hash: a third of the per-entry cost).
+    pub(crate) hashes: Column<u32>,
+}
+
+impl PathTable {
+    /// The table of `ix`: the one its snapshot holds, or built (one parallel pass).
+    pub(crate) fn of(ix: &FileIndex) -> PathTable {
+        match &ix.paths {
+            Some(t) => t.clone(),
+            None => PathTable::build(ix),
+        }
+    }
+
+    fn build(ix: &FileIndex) -> PathTable {
         let n = ix.len();
-        let roots = (0..n as EntryId)
-            .filter(|&id| ix.parent(id).is_none())
-            .map(|id| {
-                let path = Path::new(ix.name(id));
-                (path_key(path), id, path.components().count())
-            })
-            .collect();
         let hashes: Vec<u32> = (0..ix.names.len())
             .into_par_iter()
             .map(|nid| short_hash(ix.names.orig.get(nid)))
@@ -510,35 +519,88 @@ impl Lookup {
             ranks.push(before);
             before += w.count_ones();
         }
+        PathTable {
+            kids: kids.into(),
+            has_kids: has_kids.into(),
+            ranks: ranks.into(),
+            start: start.into(),
+            hashes: hashes.into(),
+        }
+    }
+
+    /// Checks everything [`Lookup`] indexes with, so a damaged table cannot cause a panic
+    /// (wrong order only gives wrong lookups): `n` entries, `u` distinct names.
+    pub(crate) fn check(&self, n: usize, u: usize) -> std::result::Result<(), String> {
+        if self.hashes.len() != u {
+            return Err(format!("{} name hashes for {u} names", self.hashes.len()));
+        }
+        if self.has_kids.len() != n.div_ceil(64) || self.ranks.len() != self.has_kids.len() {
+            return Err("folder bitmap does not match the entries".into());
+        }
+        if self.kids.iter().any(|&k| k as usize >= n) {
+            return Err("child id out of range".into());
+        }
+        let mut before = 0u32;
+        for (w, (&word, &rank)) in self.has_kids.iter().zip(self.ranks.iter()).enumerate() {
+            if rank != before
+                || (w + 1 == self.has_kids.len() && n % 64 != 0 && word >> (n % 64) != 0)
+            {
+                return Err(format!("folder bitmap word {w} is inconsistent"));
+            }
+            before += word.count_ones();
+        }
+        if self.start.len() != before as usize + 1 {
+            return Err("child ranges do not match the folders".into());
+        }
+        let mut prev = 0u32;
+        for &s in self.start.iter() {
+            if s < prev || s as usize > self.kids.len() {
+                return Err("child ranges out of order".into());
+            }
+            prev = s;
+        }
+        if prev as usize != self.kids.len() || self.start.first() != Some(&0) {
+            return Err("child ranges do not cover the children".into());
+        }
+        Ok(())
+    }
+}
+
+impl Lookup {
+    fn build(ix: &FileIndex) -> Self {
+        let roots = (0..ix.len() as EntryId)
+            .filter(|&id| ix.parent(id).is_none())
+            .map(|id| {
+                let path = Path::new(ix.name(id));
+                (path_key(path), id, path.components().count())
+            })
+            .collect();
         Lookup {
             roots,
-            kids,
-            has_kids,
-            ranks,
-            start,
-            hashes,
+            t: PathTable::of(ix),
         }
     }
 
     fn range(&self, p: EntryId) -> std::ops::Range<usize> {
         let (w, bit) = (p as usize / 64, p % 64);
-        match self.has_kids.get(w) {
+        match self.t.has_kids.get(w) {
             Some(&word) if word & (1 << bit) != 0 => {
-                let r = self.ranks[w] as usize + (word & ((1u64 << bit) - 1)).count_ones() as usize;
-                self.start[r] as usize..self.start[r + 1] as usize
+                let r =
+                    self.t.ranks[w] as usize + (word & ((1u64 << bit) - 1)).count_ones() as usize;
+                self.t.start[r] as usize..self.t.start[r + 1] as usize
             }
             _ => 0..0,
         }
     }
 
     fn children(&self, p: EntryId) -> &[u32] {
-        &self.kids[self.range(p)]
+        &self.t.kids[self.range(p)]
     }
 
     fn child(&self, ix: &FileIndex, parent: EntryId, name: &str) -> Option<EntryId> {
         let h = short_hash(name);
         let kids = self.children(parent);
-        let hash_of = |k: u32| self.hashes[ix.name_ids[k as usize] as usize];
+        let hash_of = |k: u32| self.t.hashes[ix.name_ids[k as usize] as usize];
         let first = kids.partition_point(|&k| hash_of(k) < h);
         kids[first..]
             .iter()
