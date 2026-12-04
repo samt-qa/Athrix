@@ -876,9 +876,15 @@ impl Indexer {
         let online = self.online(roots);
         self.begin_walk(&online, &online);
         let opts = walk_options(&online);
-        match catch_unwind(AssertUnwindSafe(|| walk(&opts))) {
+        // Light memory mode: the walk goes straight to a mapped snapshot file.
+        let store = self.snapshots.get().filter(|s| s.is_mapped());
+        let walked = catch_unwind(AssertUnwindSafe(|| match store {
+            Some(store) => store.walk_mapped(&opts),
+            None => walk(&opts).map_err(|e| e.to_string()),
+        }));
+        match walked {
             Ok(Ok(index)) => self.install_walked(index, roots, &online).map_err(Some),
-            Ok(Err(e)) => Err(Some(e.to_string())),
+            Ok(Err(e)) => Err(Some(e)),
             Err(_) => Err(None),
         }
     }
@@ -1024,7 +1030,9 @@ impl Indexer {
                     path = %store.snapshot_path().display(),
                     "index snapshot saved"
                 );
-                if store.is_mapped() {
+                // Not needed when the saved file is the mapped base itself (`walk_mapped`).
+                let already = !snapshot.has_changes() && snapshot.base().is_mapped();
+                if store.is_mapped() && !already {
                     self.remap(store, &live, &snapshot, roots);
                 }
             }

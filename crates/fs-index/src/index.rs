@@ -366,11 +366,71 @@ pub(crate) struct NameRemap(Vec<u32>);
 /// benchmarks and future sources such as the NTFS MFT reader.
 #[derive(Debug, Default)]
 pub struct IndexBuilder {
-    index: FileIndex,
+    pub(crate) index: FileIndex,
     buf: String,
     /// Open-addressing hash table of distinct-name ids (`u32::MAX` = empty slot), keyed by the
     /// original name. Its length is a power of two at least twice the number of names.
     table: Vec<u32>,
+    /// When set, the per-entry columns go to files instead of `index` (see
+    /// [`crate::walk_to_file`]); the names and overflow lists stay in memory.
+    pub(crate) spill: Option<Spill>,
+}
+
+/// Per-entry columns written to temporary files while building (light memory mode).
+#[derive(Debug)]
+pub(crate) struct Spill {
+    /// Folder of the column files (removed when the snapshot is written).
+    pub(crate) dir: PathBuf,
+    /// Name ids, parents, flags, sizes, mtimes, ctimes, as in the snapshot (little-endian),
+    /// then the normalized names' end offsets and text (never read while building).
+    pub(crate) cols: Vec<std::io::BufWriter<std::fs::File>>,
+    pub(crate) len: u32,
+    /// Bytes of normalized names written.
+    pub(crate) norm_len: u64,
+    /// The first write error; reported when the snapshot is written.
+    pub(crate) error: Option<std::io::Error>,
+}
+
+/// Names of the [`Spill`] files: the six per-entry columns in snapshot order, then the
+/// normalized names' ends and text.
+pub(crate) const SPILL_FILES: [&str; 8] = [
+    "ids",
+    "parents",
+    "flags",
+    "sizes",
+    "mtimes",
+    "ctimes",
+    "norm-ends",
+    "norm",
+];
+
+impl Spill {
+    pub(crate) fn create(dir: PathBuf) -> std::io::Result<Spill> {
+        std::fs::create_dir_all(&dir)?;
+        let cols = SPILL_FILES
+            .iter()
+            .map(|f| {
+                std::fs::File::create(dir.join(f))
+                    .map(|file| std::io::BufWriter::with_capacity(1 << 18, file))
+            })
+            .collect::<std::io::Result<_>>()?;
+        Ok(Spill {
+            dir,
+            cols,
+            len: 0,
+            norm_len: 0,
+            error: None,
+        })
+    }
+
+    fn put(&mut self, col: usize, bytes: &[u8]) {
+        use std::io::Write;
+        if self.error.is_none() {
+            if let Err(e) = self.cols[col].write_all(bytes) {
+                self.error = Some(e);
+            }
+        }
+    }
 }
 
 /// Hash of a name for the intern table (FNV-1a over 8-byte words, then a final mix).
@@ -418,12 +478,15 @@ impl IndexBuilder {
 
     /// Number of entries pushed so far.
     pub fn len(&self) -> usize {
-        self.index.len()
+        match &self.spill {
+            Some(s) => s.len as usize,
+            None => self.index.len(),
+        }
     }
 
     /// True if nothing was pushed yet.
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len() == 0
     }
 
     /// Adds an entry and returns its id. `parent` must be an id returned earlier (or `None`
@@ -531,7 +594,15 @@ impl IndexBuilder {
         let nid = u32::try_from(names.len()).expect("too many names");
         assert!(nid != EMPTY_SLOT, "too many names");
         names.orig.push(name);
-        names.norm.push(normalized);
+        match &mut self.spill {
+            Some(spill) => {
+                spill.norm_len += normalized.len() as u64;
+                let end = u32::try_from(spill.norm_len).expect("name arena exceeds 4 GiB");
+                spill.put(6, &end.to_le_bytes());
+                spill.put(7, normalized.as_bytes());
+            }
+            None => names.norm.push(normalized),
+        }
         self.table[slot] = nid;
         nid
     }
@@ -551,7 +622,7 @@ impl IndexBuilder {
     }
 
     fn push_entry(&mut self, parent: Option<EntryId>, nid: u32, meta: EntryMeta) -> EntryId {
-        let id = u32::try_from(self.index.len()).expect("too many entries");
+        let id = u32::try_from(self.len()).expect("too many entries");
         assert!(id != NO_PARENT, "too many entries");
         let parent = match parent {
             Some(p) => {
@@ -560,11 +631,25 @@ impl IndexBuilder {
             }
             None => NO_PARENT,
         };
+        let flags = (u8::from(meta.is_dir) * FLAG_DIR) | (u8::from(meta.is_symlink) * FLAG_SYMLINK);
+        if let Some(spill) = &mut self.spill {
+            let o = &mut self.index.overflow;
+            let size = pack_size(meta.size, id, &mut o.sizes);
+            let mtime = pack_time(meta.modified, id, &mut o.mtimes);
+            let ctime = pack_time(meta.created, id, &mut o.ctimes);
+            spill.put(0, &nid.to_le_bytes());
+            spill.put(1, &parent.to_le_bytes());
+            spill.put(2, &[flags]);
+            spill.put(3, &size.to_le_bytes());
+            spill.put(4, &mtime.to_le_bytes());
+            spill.put(5, &ctime.to_le_bytes());
+            spill.len = id + 1;
+            return id;
+        }
         let ix = &mut self.index;
         ix.name_ids.push(nid);
         ix.parents.push(parent);
-        ix.flags
-            .push((u8::from(meta.is_dir) * FLAG_DIR) | (u8::from(meta.is_symlink) * FLAG_SYMLINK));
+        ix.flags.push(flags);
         let o = &mut ix.overflow;
         ix.sizes.push(pack_size(meta.size, id, &mut o.sizes));
         ix.mtimes.push(pack_time(meta.modified, id, &mut o.mtimes));
@@ -573,7 +658,14 @@ impl IndexBuilder {
     }
 
     /// Finishes the index, releasing spare capacity.
+    ///
+    /// # Panics
+    /// On a builder made by [`crate::walk_to_file`] (its entries are on disk).
     pub fn finish(mut self) -> FileIndex {
+        assert!(
+            self.spill.is_none(),
+            "a spilling builder finishes into a file"
+        );
         self.table = Vec::new();
         let ix = &mut self.index;
         ix.names.orig.shrink();

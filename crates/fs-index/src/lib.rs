@@ -42,5 +42,5 @@ pub use exec::kind_extensions;
 pub use index::{EntryId, EntryMeta, FileIndex, IndexBuilder};
 pub use live::{ApplyStats, Change, IndexSnapshot, LiveIndex};
 pub use search::{Query, QueryError};
-pub use walk::{WalkOptions, WalkStats, walk, walk_with_stats};
+pub use walk::{WalkOptions, WalkStats, walk, walk_to_file, walk_with_stats};
 pub use watch::{WatchBatch, WatchConfig, Watcher};

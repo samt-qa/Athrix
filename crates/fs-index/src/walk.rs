@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use athrix_core::{Error, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::index::{EntryId, EntryMeta, FileIndex, IndexBuilder};
+use crate::index::{EntryId, EntryMeta, FileIndex, IndexBuilder, Spill};
 
 /// What to walk and what to skip.
 #[derive(Debug, Clone, Default)]
@@ -197,6 +197,44 @@ pub fn walk_with_stats(opts: &WalkOptions) -> Result<(FileIndex, WalkStats)> {
         stats.expected_errors,
     );
     Ok((index, stats))
+}
+
+/// Like [`walk_with_stats`], but writes the result straight to a snapshot file at `path`
+/// (open it with [`FileIndex::map`]) instead of building it in memory: the per-entry columns
+/// go to temporary files in `path`'s folder during the walk, so only the distinct names stay
+/// in memory (light memory mode). The file is complete and replaced atomically, or not at all.
+///
+/// # Errors
+/// [`Error::Config`] if an exclusion glob is invalid, [`Error::Io`] if the files cannot be
+/// written.
+pub fn walk_to_file(opts: &WalkOptions, path: &Path) -> Result<WalkStats> {
+    let exclusions = Arc::new(Exclusions::new(opts)?);
+    let mut parts = path.as_os_str().to_owned();
+    parts.push(".parts");
+    let parts = PathBuf::from(parts);
+    let mut builder = IndexBuilder::new();
+    builder.spill = Some(Spill::create(parts.clone()).map_err(|e| Error::io(&parts, e))?);
+    let counters = Arc::new(Counters::default());
+    for root in &opts.roots {
+        walk_counted(
+            root,
+            opts.follow_links,
+            &exclusions,
+            &mut builder,
+            &counters,
+        );
+    }
+    let entries = builder.len();
+    crate::snapshot::write_spilled(builder, path).map_err(|e| Error::io(path, e))?;
+    let stats = counters.stats();
+    tracing::info!(
+        entries,
+        unlisted_folders = stats.unlisted_folders,
+        access_denied = stats.access_denied,
+        "walk written to {}",
+        path.display()
+    );
+    Ok(stats)
 }
 
 /// What a walk could not read ([`walk_with_stats`]).
@@ -873,6 +911,49 @@ mod tests {
                 assert_eq!(stats.expected_errors, 1);
             }
         }
+    }
+
+    #[test]
+    fn walk_to_file_matches_the_in_memory_walk() {
+        let t = tree();
+        let opts = WalkOptions::new([t.path()]).exclude_glob("node_modules");
+        let ix = walk(&opts).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("names.0.snap");
+        walk_to_file(&opts, &file).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            [std::ffi::OsString::from("names.0.snap")],
+            "column files removed"
+        );
+        let mapped = FileIndex::map(&file).unwrap();
+        assert_eq!(
+            relative_paths(&mapped, t.path()),
+            relative_paths(&ix, t.path())
+        );
+        // The saved path table is the one built from the same entries (walk order varies).
+        let loaded = FileIndex::load(&file).unwrap();
+        assert_eq!(mapped.paths, Some(crate::live::PathTable::of(&loaded)));
+        // Normalized names were written from the spill files.
+        let norm = |x: &FileIndex| -> BTreeSet<(PathBuf, String)> {
+            (0..x.len() as u32)
+                .map(|id| (x.path(id), x.normalized_name(id).to_owned()))
+                .collect()
+        };
+        assert_eq!(norm(&mapped), norm(&ix));
+    }
+
+    #[test]
+    fn walk_to_file_of_nothing_is_a_valid_empty_snapshot() {
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("s");
+        walk_to_file(&WalkOptions::new([out.path().join("missing")]), &file).unwrap();
+        assert!(FileIndex::map(&file).unwrap().is_empty());
     }
 
     #[test]

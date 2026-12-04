@@ -12,13 +12,17 @@
 //! Version 1 sidecars (one `names.snap`) are ignored, and `names.snap` is deleted on the next
 //! save: its format is older than this build reads anyway.
 //! A snapshot is only used when the sidecar's roots equal the requested roots exactly (same
-//! order, same spelling). Saving deletes the sidecar first and rewrites it last, so a crash
-//! in between leaves a snapshot without a sidecar, which is ignored. Nothing here returns an
+//! order, same spelling). Saving writes a new numbered file, then replaces the sidecar
+//! atomically, then deletes older files: a crash at any point leaves the previous sidecar
+//! naming a complete file (an unnamed newer file is deleted by a later save). In light memory
+//! mode a walk can also write its file directly ([`SnapshotStore::walk_mapped`]); the next
+//! save then only names it. Nothing here returns an
 //! error to the caller: every problem is logged and the caller just walks.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use athrix_fs_index::{FileIndex, IndexSnapshot};
 use serde::{Deserialize, Serialize};
@@ -54,6 +58,8 @@ pub struct SnapshotStore {
     dir: PathBuf,
     /// Open snapshots as memory maps instead of loading them (light memory mode).
     mapped: bool,
+    /// A snapshot written by [`SnapshotStore::walk_mapped`] and not yet named by the sidecar.
+    pending: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl SnapshotStore {
@@ -62,6 +68,7 @@ impl SnapshotStore {
         Self {
             dir: dir.into(),
             mapped: false,
+            pending: Arc::default(),
         }
     }
 
@@ -185,23 +192,65 @@ impl SnapshotStore {
         }
     }
 
-    /// Saves the live entries of `snapshot` (base and changes since) as the snapshot of
-    /// `roots`. Errors are returned for logging only.
-    pub fn save(&self, snapshot: &IndexSnapshot, roots: &[PathBuf]) -> Result<(), String> {
+    /// The path of the next numbered snapshot file (creating the folder).
+    fn next_file(&self) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.dir)
             .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        let next = self
+            .numbered_files()
+            .iter()
+            .map(|(n, _)| n + 1)
+            .max()
+            .unwrap_or(0);
+        Ok(self.dir.join(format!("names.{next}.snap")))
+    }
+
+    /// Light memory mode: walks straight into the next snapshot file
+    /// ([`athrix_fs_index::walk_to_file`]) and opens it as a memory map, so the walked index
+    /// never sits in memory. The file becomes the stored snapshot at the next
+    /// [`SnapshotStore::save`] if nothing changed by then.
+    pub fn walk_mapped(&self, opts: &athrix_fs_index::WalkOptions) -> Result<FileIndex, String> {
+        let file = self.next_file()?;
+        athrix_fs_index::walk_to_file(opts, &file).map_err(|e| e.to_string())?;
+        let index = FileIndex::map(&file).map_err(|e| e.to_string())?;
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+        Ok(index)
+    }
+
+    /// Saves the live entries of `snapshot` (base and changes since) as the snapshot of
+    /// `roots`. A snapshot without changes over the file [`SnapshotStore::walk_mapped`] just
+    /// wrote is not written again: that file is named instead. Errors are returned for logging
+    /// only.
+    pub fn save(&self, snapshot: &IndexSnapshot, roots: &[PathBuf]) -> Result<(), String> {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let file = match pending {
+            Some(file) if !snapshot.has_changes() && snapshot.base().is_mapped() => file,
+            _ => {
+                let file = self.next_file()?;
+                snapshot.save(&file).map_err(|e| e.to_string())?;
+                file
+            }
+        };
+        self.commit(&file, roots)
+    }
+
+    /// Names `file` (in the store) as the snapshot of `roots`, then deletes older files.
+    fn commit(&self, file: &Path, roots: &[PathBuf]) -> Result<(), String> {
         let roots_path = self.roots_path();
-        match fs::remove_file(&roots_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", roots_path.display())),
-        }
-        let older = self.numbered_files();
-        let next = older.iter().map(|(n, _)| n + 1).max().unwrap_or(0);
-        let file = format!("names.{next}.snap");
-        snapshot
-            .save(&self.dir.join(&file))
-            .map_err(|e| e.to_string())?;
+        let older: Vec<_> = self
+            .numbered_files()
+            .into_iter()
+            .filter(|(_, p)| p != file)
+            .collect();
+        let file = file
+            .file_name()
+            .and_then(|f| f.to_str())
+            .ok_or("snapshot file has no name")?
+            .to_owned();
         let sidecar = Sidecar {
             version: SIDECAR_VERSION,
             file,
@@ -342,5 +391,25 @@ mod tests {
         let roots = vec![PathBuf::from("/data")];
         fs::write(store.roots_path(), br#"{"version":1,"roots":["/data"]}"#).unwrap();
         assert!(store.load(&roots).is_none());
+    }
+
+    #[test]
+    fn a_walk_written_to_file_is_named_without_writing_it_again() {
+        let data = tempfile::tempdir().unwrap();
+        fs::create_dir_all(data.path().join("docs")).unwrap();
+        fs::write(data.path().join("docs/ملف.txt"), b"x").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).with_mapped(true);
+        let roots = vec![data.path().to_path_buf()];
+        let index = store
+            .walk_mapped(&athrix_fs_index::WalkOptions::new(&roots))
+            .unwrap();
+        assert!(index.is_mapped());
+        assert!(store.load(&roots).is_none(), "not named until saved");
+        let view = IndexView::from_index(0, index);
+        store.save(&view, &roots).unwrap();
+        assert_eq!(store.snapshot_path(), dir.path().join("names.0.snap"));
+        assert_eq!(store.load(&roots).unwrap().len(), 3);
+        assert_eq!(store.numbered_files().len(), 1, "not written twice");
     }
 }

@@ -47,7 +47,7 @@
 //! corrupt or hostile input.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use athrix_core::{Error, Result};
@@ -55,6 +55,7 @@ use athrix_core::{Error, Result};
 use crate::column::{Column, SharedMap};
 
 use crate::index::{Arena, FLAG_DIR, FLAG_SYMLINK, FileIndex, NO_PARENT, Names, Overflow};
+use crate::index::{IndexBuilder, SPILL_FILES};
 use crate::live::PathTable;
 
 const MAGIC: [u8; 8] = *b"ATHRXIDX";
@@ -359,6 +360,147 @@ fn write_snapshot(ix: &FileIndex, path: &Path) -> io::Result<()> {
         .inner
         .into_inner()
         .map_err(io::IntoInnerError::into_error)?;
+    file.sync_all()
+}
+
+/// Writes the snapshot of a builder whose per-entry columns were spilled to files
+/// ([`crate::walk_to_file`]) to `path` (atomically, like [`FileIndex::save`]), then removes
+/// the column files. Only the names, the overflow lists and, briefly, the path table (built
+/// from the file mapped so far) are in memory.
+pub(crate) fn write_spilled(mut b: IndexBuilder, path: &Path) -> io::Result<()> {
+    let mut spill = b.spill.take().expect("a spilling builder");
+    let flushed: io::Result<()> = spill.cols.iter_mut().try_for_each(Write::flush);
+    spill.cols.clear();
+    let tmp = tmp_path(path);
+    let result = match spill.error.take() {
+        Some(e) => Err(e),
+        None => flushed.and_then(|()| assemble(b, spill.len, spill.norm_len, &spill.dir, &tmp)),
+    };
+    let _ = fs::remove_dir_all(&spill.dir);
+    match result.and_then(|()| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn assemble(b: IndexBuilder, n: u32, norm_len: u64, cols: &Path, tmp: &Path) -> io::Result<()> {
+    let mut ix = b.index;
+    let o = &ix.overflow;
+    let mut counts: Counts = [
+        u64::from(n),
+        ix.names.len() as u64,
+        ix.names.orig.text.len() as u64,
+        norm_len,
+        o.sizes.len() as u64,
+        o.mtimes.len() as u64,
+        o.ctimes.len() as u64,
+        0,
+        0,
+    ];
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp)?;
+    let mut w = HashWriter {
+        inner: BufWriter::with_capacity(IO_BUFFER, file),
+        hasher: crc32fast::Hasher::new(),
+        buf: Vec::with_capacity(CHUNK * 8),
+        written: 0,
+    };
+    w.put(&MAGIC)?;
+    w.put(&FORMAT_VERSION.to_le_bytes())?;
+    w.put(&normalizer_version().to_le_bytes())?;
+    for c in counts {
+        w.put(&c.to_le_bytes())?;
+    }
+    let copy = |w: &mut HashWriter, name: &str| -> io::Result<()> {
+        let copied = io::copy(&mut File::open(cols.join(name))?, &mut w.inner)?;
+        w.written += copied;
+        w.pad()
+    };
+    for name in &SPILL_FILES[..6] {
+        let copied = io::copy(&mut File::open(cols.join(name))?, &mut w.inner)?;
+        w.written += copied;
+        w.pad()?;
+    }
+    w.put_col(&o.sizes, |(id, v)| pair(id, v.to_le_bytes()))?;
+    w.put_col(&o.mtimes, |(id, v)| pair(id, v.to_le_bytes()))?;
+    w.put_col(&o.ctimes, |(id, v)| pair(id, v.to_le_bytes()))?;
+    w.put_col(&ix.names.orig.ends, u32::to_le_bytes)?;
+    w.put(&ix.names.orig.text)?;
+    w.pad()?;
+    copy(&mut w, SPILL_FILES[6])?;
+    copy(&mut w, SPILL_FILES[7])?;
+    let mut written = w.written;
+    let mut file = w
+        .inner
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    if written != file.metadata()?.len() {
+        return Err(io::Error::other(
+            "spilled columns have an unexpected length",
+        ));
+    }
+
+    // The path table needs the parents and name ids: read them from the file written so far.
+    let table = {
+        let (starts, _) = layout(&counts);
+        let map = SharedMap::new(&file)?;
+        let col = |s: Sec| {
+            Column::mapped(&map, starts[s as usize] as usize, n as usize)
+                .ok_or_else(|| io::Error::other("misaligned spilled column"))
+        };
+        let view = FileIndex {
+            name_ids: col(Sec::NameIds)?,
+            parents: col(Sec::Parents)?,
+            // Already written: moved, not copied.
+            names: std::mem::take(&mut ix.names),
+            ..FileIndex::default()
+        };
+        PathTable::of(&view)
+    };
+    drop(ix);
+    let mut w = HashWriter {
+        inner: BufWriter::with_capacity(IO_BUFFER, file),
+        hasher: crc32fast::Hasher::new(),
+        buf: Vec::with_capacity(CHUNK * 8),
+        written,
+    };
+    w.inner.seek(SeekFrom::End(0))?;
+    w.put_col(&table.kids, u32::to_le_bytes)?;
+    w.put_col(&table.has_kids, u64::to_le_bytes)?;
+    w.put_col(&table.ranks, u32::to_le_bytes)?;
+    w.put_col(&table.start, u32::to_le_bytes)?;
+    w.put_col(&table.hashes, u32::to_le_bytes)?;
+    written = w.written;
+    counts[7] = table.kids.len() as u64;
+    counts[8] = table.start.len() as u64;
+    drop(table);
+    file = w
+        .inner
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    file.seek(SeekFrom::Start(16 + 7 * 8))?;
+    file.write_all(&counts[7].to_le_bytes())?;
+    file.write_all(&counts[8].to_le_bytes())?;
+
+    // The checksum covers the patched header: hash the whole file once more.
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0; IO_BUFFER];
+    let mut left = written;
+    while left > 0 {
+        let k = (left as usize).min(buf.len());
+        file.read_exact(&mut buf[..k])?;
+        hasher.update(&buf[..k]);
+        left -= k as u64;
+    }
+    file.write_all(&hasher.finalize().to_le_bytes())?;
     file.sync_all()
 }
 

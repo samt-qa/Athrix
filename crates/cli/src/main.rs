@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   athrix interpret <TEXT>... [--explain] [--today YYYY-MM-DD]
       read plain Arabic or English as filters («ملفات PDF من الأسبوع الماضي» →
       ext:pdf dm:lastweek); prints the query, or exits 1 when there is nothing to suggest
-  athrix index <ROOT>... [--method auto|walk|ntfs] [--save FILE] [--exclude GLOB]...
+  athrix index <ROOT>... [--method auto|walk|ntfs] [--save FILE | --to-file FILE] [--exclude GLOB]...
                [--no-default-excludes]
       index the roots and print entries, time, method per root and memory.
       auto: NTFS enumeration for whole drives (C:\\) when elevated, walk otherwise;
@@ -104,6 +104,7 @@ fn cmd_index(args: &[String]) -> Result<ExitCode, CliError> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut method = IndexMethod::Auto;
     let mut save: Option<PathBuf> = None;
+    let mut to_file: Option<PathBuf> = None;
     let mut excludes: Vec<String> = Vec::new();
     let mut defaults = true;
     let mut it = args.iter();
@@ -118,6 +119,7 @@ fn cmd_index(args: &[String]) -> Result<ExitCode, CliError> {
                 }
             }
             "--save" => save = Some(value(&mut it, "--save")?.into()),
+            "--to-file" => to_file = Some(value(&mut it, "--to-file")?.into()),
             "--exclude" => excludes.push(value(&mut it, "--exclude")?.into()),
             "--no-default-excludes" => defaults = false,
             flag if flag.starts_with("--") => {
@@ -144,6 +146,18 @@ fn cmd_index(args: &[String]) -> Result<ExitCode, CliError> {
         Err(_) => println!("elevated: n/a"),
     }
     let start = Instant::now();
+    if let Some(path) = to_file {
+        // The light-memory-mode walk: straight to a snapshot file, nothing kept in memory.
+        athrix_fs_index::walk_to_file(&opts, &path)?;
+        let index = FileIndex::map(&path)?;
+        println!(
+            "walked to {}: {} entries in {:.2?}",
+            path.display(),
+            index.len(),
+            start.elapsed()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     let done = match index_roots(&opts, method) {
         Ok(d) => d,
         Err(NtfsIndexError::Ntfs(e)) => {
